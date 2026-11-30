@@ -77,6 +77,10 @@ static bool warm = true;
 module_param(warm, bool, 0644);
 MODULE_PARM_DESC(warm, "translate a file's known sites all at once at its first trap in a process (default on)");
 
+static bool retarget = true;
+module_param(retarget, bool, 0644);
+MODULE_PARM_DESC(retarget, "make region exits to an AVX instruction that keeps trapping jump to its translation (default on)");
+
 static bool lazy = true;
 module_param(lazy, bool, 0644);
 MODULE_PARM_DESC(lazy, "give the other AVX instructions of a region an entry only once they are "
@@ -89,8 +93,9 @@ MODULE_PARM_DESC(force, "load even if the CPU already supports AVX (for testing 
 static unsigned long stat_fast, stat_slow, stat_translated, stat_patched, stat_patched_short,
 	stat_patched_int, stat_regions, stat_regions_borrowing, stat_unsupported,
 	stat_short_refused, stat_unpatched, stat_diverted, stat_evicted, stat_evicted_int,
-	stat_evict_traps, stat_evict_undone, stat_lazy;
+	stat_evict_traps, stat_evict_undone, stat_lazy, stat_retargeted;
 module_param(stat_fast, ulong, 0444);
+module_param(stat_retargeted, ulong, 0444);
 module_param(stat_lazy, ulong, 0444);
 module_param(stat_slow, ulong, 0444);
 module_param(stat_translated, ulong, 0444);
@@ -141,6 +146,7 @@ struct fa_tr {
 	u8 len;
 	u8 bytes[15];		/* what guest memory holds at this address */
 	u8 dv_tried;		/* fa_divert() has been tried */
+	u8 rt_done;		/* keeps trapping: region exits to it are aimed past it (fa_retarget()) */
 	u8 evicted;		/* first byte(s) rewritten by eviction (fa_ev_window()): */
 #define FA_EV_OURS	1	/*   an instruction of ours */
 #define FA_EV_INT	2	/*   an integer instruction */
@@ -176,6 +182,8 @@ struct fa_mm {
 	u8 cpuid_mode;			/* 0: per binary, 1: never report AVX, 2: always */
 	struct mutex lock;		/* translation, regions, patching */
 	struct xarray tr;		/* guest rip -> struct fa_tr */
+	struct xarray exits;		/* AVX instruction -> struct fa_exit: region exits to it */
+	unsigned long rt_avx[FA_RG_EXITS];	/* fa_exits_aim() -> fa_exits_note() */
 	struct list_head regions;
 	int nregions;
 	spinlock_t pool_lock;
@@ -234,11 +242,29 @@ static struct fa_mm *fa_mm_find(struct mm_struct *mm)
 	return NULL;
 }
 
+/* A region exit to an AVX instruction: see fa_retarget(). */
+struct fa_exit {
+	struct fa_exit *next;
+	unsigned long at;	/* its jmp rel32, in the code cache */
+	unsigned long t;	/* where it jumps: the AVX instruction, or integer code that falls into it */
+};
+
+static void fa_exits_free(struct fa_exit *e)
+{
+	struct fa_exit *nx;
+
+	for (; e; e = nx) {
+		nx = e->next;
+		kfree(e);
+	}
+}
+
 static void fa_mm_free(struct fa_mm *fm)
 {
 	struct fa_region *r, *rn;
 	struct fa_pool *p, *pn;
 	struct fa_tr *tr;
+	struct fa_exit *ex;
 	unsigned long idx;
 
 	cancel_work_sync(&fm->refill_work);
@@ -247,6 +273,9 @@ static void fa_mm_free(struct fa_mm *fm)
 	xa_for_each(&fm->tr, idx, tr)
 		kfree(tr);
 	xa_destroy(&fm->tr);
+	xa_for_each(&fm->exits, idx, ex)
+		fa_exits_free(ex);
+	xa_destroy(&fm->exits);
 	xa_destroy(&fm->warmed);
 	list_for_each_entry_safe(r, rn, &fm->regions, list)
 		kfree(r);
@@ -347,6 +376,7 @@ static struct fa_mm *fa_mm_get(struct mm_struct *mm)
 	fm->mm = mm;
 	mutex_init(&fm->lock);
 	xa_init(&fm->tr);
+	xa_init(&fm->exits);
 	xa_init(&fm->warmed);
 	INIT_LIST_HEAD(&fm->regions);
 	INIT_LIST_HEAD(&fm->pools);
@@ -869,23 +899,9 @@ static bool fa_borrowed(struct fa_mm *fm, unsigned long ip)
  * those borrowed bytes may be patched afterwards, or that jump would silently
  * change its target: see fa_borrowed().
  */
-static int fa_patch_site(struct fa_mm *fm, struct fa_tr *tr, unsigned long ip,
-			 const u8 *bytes)
+static int fa_write_jmp(struct fa_tr *tr, unsigned long ip, const u8 *jmp, int plen)
 {
-	long rel = (long)(tr->stub - (ip + 5));
-	s32 rel32 = (s32)rel;
-	int plen = min_t(int, tr->len, 5);
-	u8 jmp[5];
 	u8 b;
-
-	if (rel != rel32)
-		return FW_REL;
-	jmp[0] = 0xe9;
-	memcpy(jmp + 1, &rel32, 4);
-	if (memcmp(jmp + plen, bytes + plen, 5 - plen))
-		return FW_BYTES;
-	if (fa_borrowed(fm, ip))
-		return FW_BORROWED;
 
 	if (tr->bytes[0] != 0xc4 && tr->bytes[0] != 0xc5) {
 		b = 0xc4;
@@ -902,6 +918,28 @@ static int fa_patch_site(struct fa_mm *fm, struct fa_tr *tr, unsigned long ip,
 		return FW_POKE;
 	tr->bytes[0] = jmp[0];
 	fa_sync();
+	return FW_OK;
+}
+
+static int fa_patch_site(struct fa_mm *fm, struct fa_tr *tr, unsigned long ip,
+			 const u8 *bytes)
+{
+	long rel = (long)(tr->stub - (ip + 5));
+	s32 rel32 = (s32)rel;
+	int plen = min_t(int, tr->len, 5), ret;
+	u8 jmp[5];
+
+	if (rel != rel32)
+		return FW_REL;
+	jmp[0] = 0xe9;
+	memcpy(jmp + 1, &rel32, 4);
+	if (memcmp(jmp + plen, bytes + plen, 5 - plen))
+		return FW_BYTES;
+	if (fa_borrowed(fm, ip))
+		return FW_BORROWED;
+	ret = fa_write_jmp(tr, ip, jmp, plen);
+	if (ret)
+		return ret;
 	stat_patched++;
 	if (tr->len < 5)
 		stat_patched_short++;
@@ -1543,6 +1581,194 @@ static bool fa_rgn_reaches(const struct fa_rgn *rg, unsigned long ip)
 }
 
 /*
+ * Region exits. A region leaves for code it does not contain with a jump to
+ * the guest address. When that is an AVX instruction that could not be
+ * patched, or integer code that falls into one a few instructions on, and
+ * fa_divert() cannot help because the exit does not go through the
+ * instruction it patches (say a "vzeroupper; ret" tail that a loop's
+ * conditional jumps lead to, beyond what the region took in), the exit
+ * traps every time it is taken. So such exits are remembered, under the AVX
+ * instruction, and once it has trapped FA_DIVERT_HITS times without a patch
+ * they are made to jump to a translation of their target instead
+ * (fa_retarget()): its stub, or for integer code a region built from there
+ * (as fa_divert() builds one, but not patched in). The jump is rewritten in
+ * the code cache the way a guest site is patched (fa_write_jmp()), with a
+ * record for the exit address, so a thread that meets the jump half-written
+ * is sent to the same place. An exit built later is aimed there from the
+ * start where that translation exists (fa_exits_aim()), and remembered
+ * otherwise, for the next trap.
+ *
+ * The translation is then entered without the check of the instruction's
+ * bytes that a trap makes, as a region runs its copy of the code it took in
+ * unchecked. So, as for a region, only read-only file-backed text: the
+ * target must be in the same mapping as the region's start.
+ */
+static bool fa_rel32(u8 *jmp, unsigned long at, unsigned long target)
+{
+	long rel = (long)(target - (at + 5));
+	s32 rel32 = (s32)rel;
+
+	if (rel != rel32)
+		return false;
+	jmp[0] = 0xe9;
+	memcpy(jmp + 1, &rel32, 4);
+	return true;
+}
+
+/* ip's translation, if it has one and memory is still as its record says */
+static struct fa_tr *fa_tr_current(struct fa_mm *fm, unsigned long ip)
+{
+	struct fa_tr *tr = xa_load(&fm->tr, ip);
+	u8 b[15];
+
+	if (!tr || !tr->stub ||
+	    copy_from_user(b, (void __user *)ip, tr->len) || memcmp(b, tr->bytes, tr->len))
+		return NULL;
+	return tr;
+}
+
+/* The AVX instruction at ip, or that ip falls into over a few integer ones; 0 if none. */
+#define FA_RT_INT	4
+
+static unsigned long fa_avx_at(unsigned long ip, unsigned long hi)
+{
+	struct fa_insn in;
+	struct fa_int ii;
+	u8 buf[16];
+	u16 xmm;
+	int k, n;
+
+	for (k = 0; k <= FA_RT_INT && ip < hi; k++) {
+		n = fa_read_insn(ip, buf);
+		if (!n)
+			return 0;
+		if (!fa_decode(buf, n, ip, &in))
+			return in.kind != FA_K_XGETBV ? ip : 0;
+		if ((fa_decode_int(buf, n, ip, &ii) && fa_decode_sse(buf, n, ip, &ii, &xmm)) ||
+		    ii.kind != FA_I_PLAIN)
+			return 0;
+		ip += ii.len;
+	}
+	return 0;
+}
+
+/*
+ * A region was built at addr, not yet written to the cache. Find its exits
+ * that lead to an AVX instruction (fm->rt_avx[]), and aim those where it is
+ * known to keep trapping at their target's translation, if there is one.
+ */
+static void fa_exits_aim(struct fa_mm *fm, const struct fa_rgn *rg, unsigned long addr)
+{
+	struct vm_area_struct *vma;
+	unsigned long lo = 0, hi = 0;
+	u32 j;
+
+	for (j = 0; j < rg->nexit; j++)
+		fm->rt_avx[j] = 0;
+	if (!retarget || !patch)
+		return;
+	mmap_read_lock(fm->mm);
+	vma = vma_lookup(fm->mm, rg->entry_ip);
+	if (vma && vma->vm_file && !(vma->vm_flags & (VM_WRITE | VM_SHARED))) {
+		lo = vma->vm_start;
+		hi = vma->vm_end;
+	}
+	mmap_read_unlock(fm->mm);
+
+	for (j = 0; j < rg->nexit; j++) {
+		unsigned long t = rg->exits[j].ip, at = addr + rg->exits[j].jmp, a;
+		u8 *p = fm->buf + rg->exits[j].jmp;
+		struct fa_tr *tr, *atr;
+		s32 rel;
+
+		if (t < lo || t >= hi || p[0] != 0xe9)
+			continue;	/* other text, or out of rel32 reach (ff 25) */
+		memcpy(&rel, p + 1, 4);
+		if (at + 5 + (long)rel != t)
+			continue;
+		tr = xa_load(&fm->tr, t);
+		if (tr && tr->bytes[0] == 0xe9)
+			continue;	/* patched: does not trap */
+		a = fa_avx_at(t, hi);
+		atr = a ? xa_load(&fm->tr, a) : NULL;
+		if (!a || (atr && atr->stub && atr->bytes[0] == 0xe9))
+			continue;
+		tr = atr && atr->rt_done ? fa_tr_current(fm, t) : NULL;
+		if (tr && fa_rel32(p, at, tr->stub))
+			stat_retargeted++;
+		else
+			fm->rt_avx[j] = a;
+	}
+}
+
+/* ... and once it is there, remember the others (see fa_retarget()). */
+static void fa_exits_note(struct fa_mm *fm, const struct fa_rgn *rg, unsigned long addr)
+{
+	u32 j;
+
+	for (j = 0; j < rg->nexit; j++) {
+		unsigned long a = fm->rt_avx[j];
+		struct fa_exit *e, *old;
+
+		if (!a)
+			continue;
+		e = kmalloc(sizeof(*e), GFP_KERNEL);
+		if (!e)
+			return;
+		e->at = addr + rg->exits[j].jmp;
+		e->t = rg->exits[j].ip;
+		e->next = xa_load(&fm->exits, a);
+		old = xa_store(&fm->exits, a, e, GFP_KERNEL);
+		if (xa_is_err(old)) {
+			kfree(e);
+			return;
+		}
+	}
+}
+
+static struct fa_tr *fa_translate_region(struct fa_mm *fm, unsigned long ip,
+					 const u8 *buf, int nread, unsigned long via);
+
+/*
+ * The instruction at ip (record tr, checked against memory) keeps trapping:
+ * make the region exits that lead to it jump to a translation of their
+ * target. Called with fm->lock held.
+ */
+static void fa_retarget(struct fa_mm *fm, unsigned long ip, struct fa_tr *tr)
+{
+	struct fa_exit *e = xa_erase(&fm->exits, ip), *nx;
+
+	tr->rt_done = 1;
+	for (; e; e = nx) {
+		struct fa_tr *xt, *ttr = tr;
+		u8 cur[5], jmp[5];
+		s32 rel;
+
+		nx = e->next;
+		if (copy_from_user(cur, (void __user *)e->at, 5) || cur[0] != 0xe9)
+			goto next;
+		memcpy(&rel, cur + 1, 4);
+		if (e->at + 5 + (long)rel != e->t)
+			goto next;	/* aimed elsewhere already */
+		if (e->t != ip) {
+			/* integer code before it: its translation, or a region from there */
+			ttr = fa_tr_current(fm, e->t);
+			if (!ttr)
+				ttr = fa_translate_region(fm, ip, NULL, 0, e->t);
+			if (!ttr || !ttr->stub)
+				goto next;
+		}
+		if (!fa_rel32(jmp, e->at, ttr->stub))
+			goto next;
+		xt = fa_tr_store(fm, e->at, ttr->stub, cur, 5);
+		if (xt && !fa_write_jmp(xt, e->at, jmp, 5))
+			stat_retargeted++;
+next:
+		kfree(e);
+	}
+}
+
+/*
  * Translate the code around ip as a region (see core/region.c) and hook its
  * instructions up. Returns the translation record for ip.
  *
@@ -1606,9 +1832,13 @@ static struct fa_tr *fa_translate_region(struct fa_mm *fm, unsigned long ip,
 		return NULL;
 	if (!via && (ret < 0 || rg->it[0].kind != FA_R_OURS))
 		return fa_tr_store(fm, ip, 0, buf, min(nread, 15));
+	if (!single)
+		fa_exits_aim(fm, rg, addr);
 	if (fa_poke(addr, fm->buf, rg->len))
 		return NULL;
 	main->used = addr + ALIGN(rg->len, 16) - main->start;
+	if (!single)
+		fa_exits_note(fm, rg, addr);
 	stat_translated += rg->n;
 	stat_regions++;
 	if (rg->has_map)
@@ -1683,6 +1913,9 @@ static struct fa_tr *fa_translate_region(struct fa_mm *fm, unsigned long ip,
 			cand = -2;
 		}
 	}
+	/* entered at via, as fa_retarget() needs, even where it cannot be patched */
+	if (via && !xa_load(&fm->tr, via))
+		fa_make_entry(fm, main, rg, &rg->it[0], false);
 	return xa_load(&fm->tr, via ?: ip);
 }
 
@@ -1871,6 +2104,8 @@ found:
 		tr->dv_tried = 1;
 		fa_divert(fm, ip, tr);
 	}
+	if (tr->unp && atomic_long_read(&tr->hits) >= FA_DIVERT_HITS && retarget && patch)
+		fa_retarget(fm, ip, tr);
 	if (!fa_thread_setup(fm)) {
 		if (fm->enabled)
 			force_sig(SIGILL);
@@ -1918,8 +2153,9 @@ static int fa_die(struct notifier_block *nb, unsigned long val, void *data)
 				if (tr->unp) {
 					/* reported unpatched: count, and try fa_divert() at some point */
 					fa_unp_hit(tr->unp);
-					if (atomic_long_inc_return(&tr->hits) >= FA_DIVERT_HITS &&
-					    !READ_ONCE(tr->dv_tried) && READ_ONCE(divert) && patch)
+					if (atomic_long_inc_return(&tr->hits) >= FA_DIVERT_HITS && patch &&
+					    ((!READ_ONCE(tr->dv_tried) && READ_ONCE(divert)) ||
+					     (READ_ONCE(retarget) && xa_load(&fm->exits, regs->ip))))
 						goto slow;
 				}
 				if (tr->evicted) {

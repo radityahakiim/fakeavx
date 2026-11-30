@@ -15,6 +15,11 @@
  *    functions). After a few traps fakeavx must patch the "mov" instead
  *    (fa_divert()), and the traps must stop.
  *  - gv_func(): the same, laid out like GCC's (the assembler's nop padding).
+ *  - xt_func(): the instruction is only reached by a conditional jump, from
+ *    a region that does not take it in (it is too far away), and nothing
+ *    falls through to it, so it cannot be diverted. After a few traps the
+ *    region's exit must jump to its translation (fa_retarget()), and the
+ *    traps must stop.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -66,6 +71,25 @@ __asm__(
 	"	vpaddd %ymm1, %ymm2, %ymm0\n"	/* c5 ed fe c1: window refused */
 	"	.byte 0x66, 0xd9, 0xd0\n"	/* data16 fnop: not evictable */
 	"	paddd %xmm7, %xmm4\n"		/* 66 0f fe e7 */
+	"	ret\n"
+	"int3\n"
+	".p2align 4, 0xcc\n");
+
+/* A tail reached only by a jump, beyond the region's reach (FA_RG_SPAN). */
+__asm__(
+	".text\n"
+	".p2align 4, 0xcc\n"
+	"xt_func:\n"
+	"	.byte 0xc4, 0xe1, 0x6d, 0xfe, 0xc1\n"	/* vpaddd %ymm1, %ymm2, %ymm0: 5 bytes */
+	"	xor %eax, %eax\n"
+	"	jz xt_tail\n"
+	"	ret\n"
+	"	.skip 8192, 0xcc\n"
+	".p2align 4, 0xcc\n"
+	"xt_tail:\n"
+	"	vpaddd %ymm1, %ymm2, %ymm0\n"	/* c5 ed fe c1: window refused */
+	"	.byte 0x66, 0xd9, 0xd0\n"	/* data16 fnop: not evictable */
+	"	paddd %xmm7, %xmm4\n"
 	"	ret\n"
 	"int3\n"
 	".p2align 4, 0xcc\n");
@@ -129,6 +153,7 @@ __attribute__((noinline)) static void name(int n, int *out)			\
 }
 CALLS(calls, "dv_func")
 CALLS(gcalls, "gv_func")
+CALLS(xcalls, "xt_func")
 
 static int check(const int *out, int n)
 {
@@ -145,7 +170,7 @@ int main(void)
 {
 	uintptr_t text = (uintptr_t)loop & ~(uintptr_t)0xfffff;
 	int out[12], n = 0, ok;
-	unsigned long fast, dv;
+	unsigned long fast, dv, rt;
 	char line[1024];
 	FILE *f;
 
@@ -179,6 +204,18 @@ int main(void)
 	printf("fall-through, GCC layout: %s, %lu traps in 100000 calls, %lu diverted\n",
 	       check(out, 100000) ? "correct" : "WRONG", fast, dv);
 	ok &= dv == 1 && fast < 100;
+
+	fast = stat("stat_fast");
+	dv = stat("stat_diverted");
+	rt = stat("stat_retargeted");
+	xcalls(100000, out);
+	ok &= check(out, 100000);
+	fast = stat("stat_fast") - fast;
+	dv = stat("stat_diverted") - dv;
+	rt = stat("stat_retargeted") - rt;
+	printf("reached by a jump: %s, %lu traps in 100000 calls, %lu diverted, %lu exits retargeted\n",
+	       check(out, 100000) ? "correct" : "WRONG", fast, dv, rt);
+	ok &= dv == 0 && rt == 1 && fast < 100;
 
 	f = fopen("/proc/fakeavx/unpatched", "r");
 	while (f && fgets(line, sizeof(line), f))

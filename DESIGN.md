@@ -560,6 +560,33 @@ instructions nothing falls into: a `vzeroupper; ret` reached only by a jump
 from a region that ran out of room before reaching it, or an instruction right
 after a `call`.
 
+**Retargeting region exits.** The first of those is reached from translated
+code: a region leaves for code it does not contain through a `jmp` to the
+guest address, and `u8_count_byte`'s fourteen `jae` to its tail, beyond the
+96 instructions a region takes in, all became such exits. Their target is
+`mov %rcx,%rax; vzeroupper; ret`; the `vzeroupper` cannot be patched, and
+diverting at the instruction before it only helps the path that falls through.
+So a region now remembers its exits that lead to an AVX instruction, directly
+or over up to four integer instructions (kmod/main.c, fa_exits_aim()). Once
+that instruction has trapped 16 times without a patch, those exits are
+rewritten to jump to a translation of their target instead (fa_retarget()):
+the instruction's own stub, or for integer code before it a region built
+from there, as fa_divert() builds one but without a patch, since that code
+is entered only through the exits. The exit's `jmp` is in the code cache and
+other threads may be running through it, so it is rewritten the way guest
+sites are patched: first byte `c4`, then the displacement, then `e9`, with a
+serializing IPI between the steps and a record for the exit's address that
+sends a thread trapping on the half-written jump to the same place. Regions
+built later aim such exits there from the start, if that translation exists
+yet, and the next trap does the rest. The translation is then entered
+without the byte check that a trap makes, as a region runs its copies
+unchecked, so this is limited to read-only file-backed text in the same
+mapping as the region. In the harness (rebuilt, with the address space on both
+sides of the library blocked), kernels trapping on every call went from 4 to
+1, with 4 exits retargeted. The one left, `f32_matmul64`, is the instruction
+after a `call`, which only a `ret` leads to. Fixing that would mean returning
+into the code cache, which unwinders and exceptions would see.
+
 **Policy.** Every process is handled by default (`policy=1`); `FAKEAVX=0` in
 the environment opts a program out.
 

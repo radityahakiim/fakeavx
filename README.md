@@ -107,10 +107,11 @@ Module parameters (`/etc/modprobe.d/fakeavx.conf`, or
 | `patch` | 1 | Overwrite translated instructions with a jump. 0 traps on every execution (slow; for debugging). |
 | `divert` | 1 | When an instruction that could not be patched keeps trapping, patch the instruction before it instead (below). |
 | `warm` | 1 | Translate all of a file's known sites at once, the first time a process traps in it (below). |
+| `retarget` | 1 | When an instruction that could not be patched keeps trapping, make the jumps out of translated code that lead to it go to its translation instead (below). |
 | `lazy` | 1 | Give the other AVX instructions of a region an entry only once they are entered directly (each such entry costs a trap then); 0 gives all of them one up front. |
 | `evict` | 1 | When a 3-4 byte instruction's jump window is unusable, rewrite the first byte(s) of the next instruction (one the same region translates or carries) to move the window (below). |
 | `autocpuid` | 1 | Find a binary's `cpuid` instructions automatically (below). |
-| `stat_*` | — | Read-only counters, e.g. `stat_slow` (first-time traps), `stat_fast` (repeat traps), `stat_regions`, `stat_patched`, `stat_cpuid`, `stat_scans`, `stat_unsupported`, `stat_short_refused` (3-4 byte instructions left trapping because their stub window was unavailable), `stat_unpatched` (all instructions left trapping, for any reason), `stat_diverted` (of those, how many were then diverted at the instruction before), `stat_evicted` (short instructions patched by rewriting the next one; `stat_evicted_int`: of them, where the next one is an integer instruction), `stat_evict_traps` (direct jumps into such a rewritten instruction, each a trap), `stat_evict_undone` (evictions undone after 16 such jumps: integer instructions given their bytes back, and AVX instructions their own jump), `stat_lazy` (AVX instructions in regions left without an entry), `stat_warmed` (sites translated by warm-up), `stat_warm_stale` (warm-up sites dropped because their file changed), and where first executions spend their time: `stat_ns_slow` (all of the slow path), `stat_ns_scan` (looking for `cpuid` instructions, part of it), `stat_ns_warm`, `stat_ns_build` (building translations), `stat_ns_map`, `stat_ns_poke` (`stat_pokes` writes), `stat_ns_sync` (`stat_syncs` IPI rounds; `stat_syncs_skipped`: not needed, single-threaded process). |
+| `stat_*` | — | Read-only counters, e.g. `stat_slow` (first-time traps), `stat_fast` (repeat traps), `stat_regions`, `stat_patched`, `stat_cpuid`, `stat_scans`, `stat_unsupported`, `stat_short_refused` (3-4 byte instructions left trapping because their stub window was unavailable), `stat_unpatched` (all instructions left trapping, for any reason), `stat_diverted` (of those, how many were then diverted at the instruction before), `stat_evicted` (short instructions patched by rewriting the next one; `stat_evicted_int`: of them, where the next one is an integer instruction), `stat_evict_traps` (direct jumps into such a rewritten instruction, each a trap), `stat_evict_undone` (evictions undone after 16 such jumps: integer instructions given their bytes back, and AVX instructions their own jump), `stat_retargeted` (jumps out of translated code aimed at a translation instead, see `retarget`), `stat_lazy` (AVX instructions in regions left without an entry), `stat_warmed` (sites translated by warm-up), `stat_warm_stale` (warm-up sites dropped because their file changed), and where first executions spend their time: `stat_ns_slow` (all of the slow path), `stat_ns_scan` (looking for `cpuid` instructions, part of it), `stat_ns_warm`, `stat_ns_build` (building translations), `stat_ns_map`, `stat_ns_poke` (`stat_pokes` writes), `stat_ns_sync` (`stat_syncs` IPI rounds; `stat_syncs_skipped`: not needed, single-threaded process). |
 
 `stat_fast` is the number to watch: every count is a full kernel round trip.
 If it keeps climbing while a program runs, that program has hot instructions
@@ -138,6 +139,15 @@ reported on the T61 qualify; the other two follow a `call` or start a block,
 and still trap. In the GCC-built kernels of `bench/fakeavx-bench.ts`, 152 of
 the 166 short AVX instructions qualify (none did before GCC's padding was
 recognised).
+
+Diversion only helps the path that falls into the instruction. A function's
+`vzeroupper; ret` tail is often reached by jumps instead, and when those jumps
+come from translated code (a loop whose region did not take the tail in), they
+are region exits: jumps from the code cache back to the original code. Once the
+instruction has trapped 16 times, those exits are rewritten to jump to its
+translation, or to a translation of the few integer instructions before it
+that they lead to (`retarget`; `stat_retargeted` counts them). That leaves
+the instruction after a `call` trapping: only a `ret` leads there.
 
 **Warm-up.** Every instruction a first trap translates is remembered with its
 file and offset, and `fakeavx-cpuid save` (run by `fakeavx-save.timer` and at
@@ -321,8 +331,9 @@ register, and prints both values when they differ.
   not trap otherwise, gets its bytes back, and so does an AVX instruction
   that had a jump of its own (the eviction took it). An AVX instruction
   without one trapped on direct entry anyway and stays evicted. Otherwise an earlier integer instruction is patched instead
-  where possible (`divert`). What is left — e.g. `vzeroupper` before `ret`,
-  or an instruction right after a `call` — still traps once per execution.
+  where possible (`divert`), and jumps from translated code that lead to it
+  go to its translation instead (`retarget`). What is left — e.g. an
+  instruction right after a `call` — still traps once per execution.
   Watch `/proc/fakeavx/unpatched`; building with `-fPIE -pie` or
   `-static-pie` avoids it. Bun and Claude Code are such executables
   (loaded at 0x200000).
@@ -385,6 +396,7 @@ and extra arguments are passed to `insmod` (e.g. `./run.sh patch=0`).
 | Unpatched instructions reported with program, file+offset and reason (`tests/guest/unpatched_test`) | QEMU | reported, result correct |
 | Per-instruction trap counts in `/proc/fakeavx/unpatched`; diversion at the instruction before (`tests/guest/unpatched_test`, 100,000 calls) | QEMU, both CPU models | diverted after 16 traps, result correct; with `divert=0` 99,999 traps (test fails, as it should) |
 | Diversion in GCC-built code (function starts after nop padding): `unpatched_test`'s GCC-layout case; the bench kernels with the address space around them blocked as in Bun | QEMU, both CPU models | diverted after 16 traps (previous module: 99,998 traps in 100,000 calls); kernels trapping on every call 11 → 4, all results equal to the core2 build |
+| Region exits retargeted: `unpatched_test`'s tail reached only by a jump from beyond a region's reach; the bench kernels with the address space on both sides of the library blocked | QEMU (KVM, TCG `core2duo`) | 15 traps in 100,000 calls, 1 exit retargeted (`retarget=0`: 99,998 traps, test fails); kernels trapping on every call 4 → 1, all results equal to the core2 build |
 | Diversion point vs. objdump (`tests/divert_check.c`): Claude Code 2.1.326, Bun, Node | development machine | 23,670 answers, 0 wrong; with only one function start, 2 wrong (hence three) |
 | Legacy SSE/SSE2/SSE3/SSSE3/MMX carried inside regions: decoder vs. Capstone (393,000 accepted, 309,000 from real code incl. Bun and Claude Code); region test `mixsse` with borrowed registers | development machine | 0 divergences; pass (and fails when the register accounting is removed) |
 | Inline `vpcmpgtq`, `vptest ymm`, `vtestps/pd`, variable shifts, and a table-driven `crc32` routine instead of the C helper | development machine (1.18 M differential instances, mutation-checked), QEMU both CPU models (`fakeavx-prof --check` 198/198) | 0 mismatches |

@@ -201,6 +201,7 @@ struct fa_rgn {
 	/* out */
 	u32 len;		/* body length */
 	u32 n;
+	u32 nexit;		/* exits[] used */
 	u8 has_map;
 	struct fa_regmap map;
 	struct fa_ritem it[FA_RG_ITEMS];
@@ -208,7 +209,8 @@ struct fa_rgn {
 	u8 tmp[FA_MAX_STUB];
 	u64 pend[FA_RG_PEND];
 	struct { u32 pos; u64 ip; } fix[2 * FA_RG_ITEMS];
-	struct { u64 ip; u32 off; } exits[FA_RG_EXITS];
+	/* out too: where the body leaves for ip (off), its jump there (jmp, without exit_thunk) */
+	struct { u64 ip; u32 off, jmp; } exits[FA_RG_EXITS];
 };
 
 /*

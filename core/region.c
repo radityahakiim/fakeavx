@@ -362,8 +362,9 @@ static int emit_body(struct fa_rgn *r)
 				if (nexit >= FA_RG_EXITS || len + FA_ENTRY_MAX + 40 > r->cap)
 					return -1;
 				r->exits[nexit].ip = r->fix[i].ip;
-				r->exits[nexit++].off = len;
+				r->exits[nexit].off = len;
 				len += emit_leave(p + len, map);
+				r->exits[nexit++].jmp = len;
 				if (r->exit_thunk) {
 					/* mov dword %gs:GTMP, lo ; mov dword %gs:GTMP+4, hi */
 					u32 w[2] = { (u32)r->fix[i].ip, (u32)(r->fix[i].ip >> 32) };
@@ -389,6 +390,7 @@ static int emit_body(struct fa_rgn *r)
 		memcpy(p + r->fix[i].pos, &rel, 4);
 	}
 	r->len = len;
+	r->nexit = nexit;
 	return 0;
 }
 
