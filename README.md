@@ -41,6 +41,7 @@ touched at all.
 | `tests/fuzz.c` | ASan/UBSan fuzz of decoders, translator and region builder. |
 | `tests/guest/` | End-to-end test program to run on the AVX-less machine. |
 | `tests/qemu/run.sh` | Boots a kernel in QEMU with a Penryn CPU model and runs the end-to-end test. |
+| `bench/` | Under Bun: `fakeavx-bench.ts` (speed of native kernels and Bun's built-ins), `fakeavx-stress.ts` (long-run stress test of the translation). |
 
 ## Supported CPUs
 
@@ -230,6 +231,42 @@ make guest
 tests/guest/guest_test      # AVX2 + POPCNT workload, threads, fork
 tests/guest/cpuid_test      # CPUID answers + SSE4.2 (run it twice the first time)
 ```
+
+### Long-run stress test
+
+```sh
+bun bench/fakeavx-stress.ts -v --duration 1h
+```
+
+runs the kernels of `bench/kernels.c` for the whole duration. The AVX2 and
+SSE4.2 builds of each kernel are called with random sizes, alignments and
+parameters. Every result is compared bit for bit with the core2 build, and
+so are the bytes around each array. Inputs sometimes end right at a
+`PROT_NONE` page.
+
+The run goes through rounds:
+- steady: the main thread alone, with trap counts per call
+- threads: worker threads run the same code at the same time
+- churn: copies of the libraries are loaded and unloaded, and the files
+  rewritten between loads
+- jit: AVX2 and POPCNT code is written into anonymous memory and rewritten,
+  in place or through `mprotect`
+- spawn: short child processes, plus Bun's built-ins compared between
+  `FAKEAVX=sse4` and `FAKEAVX=avx2`
+
+A separate process supervises the run, so a crash is reported with the call
+each thread was in.
+
+Verbose output:
+- `-v` prints a status line every 10 s (calls, the module's counters, loads),
+  each round and child process, new `/proc/fakeavx/unpatched` entries and
+  dmesg lines.
+- `-vv` also prints each library load and unload, file rewrite and JIT remap.
+- `-vvv` also prints every call.
+- `--log FILE` keeps every event at any level (every call only with `-vvv`).
+
+The summary lists the kernels that still trap after warm-up. In QEMU, run
+`BUN=... KERNEL=... QEMU=... tests/qemu/stress.sh -v --duration 30m`.
 
 ## Profiling: which instructions are slow
 
