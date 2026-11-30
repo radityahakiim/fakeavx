@@ -42,3 +42,7 @@ __pycache__/
 # tests/selftest.sh reports
 /reports/
 /tests/guest/jit_test
+
+# make docs
+/docs/api/
+/docs/api.warnings

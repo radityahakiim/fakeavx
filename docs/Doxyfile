@@ -1,0 +1,46 @@
+# API reference: make docs (needs doxygen and graphviz) -> docs/api/index.html
+# The text is in docs/api.dox; the sources are only read for declarations,
+# call graphs and the source browser.
+PROJECT_NAME           = fakeavx
+PROJECT_NUMBER         = $(FA_DOC_VERSION)
+PROJECT_BRIEF          = "AVX, AVX2, SSE4.2 and POPCNT on CPUs that lack them"
+OUTPUT_DIRECTORY       = docs
+HTML_OUTPUT            = api
+GENERATE_HTML          = YES
+GENERATE_LATEX         = NO
+OPTIMIZE_OUTPUT_FOR_C  = YES
+MARKDOWN_SUPPORT       = YES
+EXTRACT_STATIC         = YES
+EXTRACT_LOCAL_CLASSES  = YES
+CASE_SENSE_NAMES       = YES
+SORT_MEMBER_DOCS       = NO
+INPUT                  = docs/api.dox core kmod/main.c kmod/compat.h \
+                         helpers/helper.c helpers/helper.h helpers/helper_int.c
+FILE_PATTERNS          = *.c *.h *.dox
+RECURSIVE              = NO
+SOURCE_BROWSER         = YES
+STRIP_CODE_COMMENTS    = NO
+REFERENCED_BY_RELATION = YES
+REFERENCES_RELATION    = YES
+VERBATIM_HEADERS       = NO
+HTML_EXTRA_STYLESHEET  = docs/fakeavx-doxygen.css
+GENERATE_TREEVIEW      = NO
+SEARCHENGINE           = YES
+HAVE_DOT               = YES
+DOT_IMAGE_FORMAT       = svg
+CALL_GRAPH             = YES
+CALLER_GRAPH           = YES
+CLASS_GRAPH            = YES
+COLLABORATION_GRAPH    = YES
+INCLUDE_GRAPH          = NO
+INCLUDED_BY_GRAPH      = NO
+DIRECTORY_GRAPH        = NO
+GROUP_GRAPHS           = NO
+DOT_GRAPH_MAX_NODES    = 60
+QUIET                  = YES
+WARN_IF_UNDOCUMENTED   = NO
+WARN_LOGFILE           = docs/api.warnings
+ENABLE_PREPROCESSING   = YES
+MACRO_EXPANSION        = YES
+EXPAND_ONLY_PREDEF     = YES
+PREDEFINED             = __KERNEL__ FA_UPROBE_DATA_ARG=

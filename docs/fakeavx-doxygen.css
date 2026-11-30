@@ -1,0 +1,19 @@
+/* fakeavx: Doxygen's defaults, with the type and accent of the "Inside fakeavx" page */
+@import url("https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans:wght@400;600&display=swap");
+html {
+  --font-family-normal: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --font-family-monospace: "IBM Plex Mono", ui-monospace, Menlo, monospace;
+  --font-family-title: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --font-family-search: "IBM Plex Sans", system-ui, sans-serif;
+  --page-link-color: #2a78d6;
+  --page-visited-link-color: #2a6abf;
+}
+html.dark-mode {
+  --page-link-color: #6aa6ef;
+  --page-visited-link-color: #8fb7ea;
+}
+@media (prefers-color-scheme: dark) {
+  html:not(.light-mode) { --page-link-color: #6aa6ef; --page-visited-link-color: #8fb7ea; }
+}
+body, table, div, p, dl { font-size: 15px; line-height: 1.55; }
+div.contents { max-width: 1040px; }

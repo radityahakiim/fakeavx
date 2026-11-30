@@ -1,0 +1,1631 @@
+/**
+ * \mainpage fakeavx
+ *
+ * fakeavx is a Linux kernel module that lets programs built for AVX, AVX2, SSE4.2 and POPCNT run on x86-64 CPUs that lack them, such as the Core 2 family. It has been run on a Core 2 Duo P8600 (Penryn, SSE4.1) and a Core 2 Quad (SSSE3 only), and builds against Linux 6.1 to 7.4.
+ *
+ * \section how How it works
+ *
+ * 1. The CPU raises \#UD on an instruction it does not have. The kernel calls fa_die(), a die notifier registered with the highest priority.
+ * 2. The first time, fa_slow() builds a region around the instruction: fa_region_build() decodes forward, translates AVX, AVX2, POPCNT and SSE4.2 instructions to SSE4.1 with fa_translate(), and carries the integer and plain SSE instructions in between, so loops run in the cache. Code that is not read-only and file-backed (JIT output) is translated one instruction at a time.
+ * 3. The region body goes into a code cache mapping in the process (fa_region_get()), next to the helper blob (FA_BLOB_HELPER). An entry stub (fa_emit_entry()) borrows XMM registers to hold the upper halves of ymm registers; the rest live in the per-thread state block behind \%gs (FA_ST_HI).
+ * 4. fa_make_entry() and fa_patch_site() overwrite the instruction with a jump to its stub. Every later execution runs the translation without entering the kernel. The region's other AVX instructions run inside it and get an entry of their own only when something jumps straight to them (`lazy`).
+ * 5. CPUID: fa_cpuid_handler() answers each cpuid instruction of a binary through a uprobe, adding SSE4.1, SSE4.2 and POPCNT, and AVX/AVX2 for binaries that use them anyway.
+ *
+ * \section short Short instructions and eviction
+ *
+ * A jump is 5 bytes. A shorter instruction borrows the first byte(s) of the next one as the top of its displacement, which fixes where the stub must be (fa_window_get()). In a non-PIE program a VEX prefix there puts that window below address 0. Eviction (fa_ev_next(), fa_ev_window(), fa_ev_poke()) rewrites the next instruction's first byte(s) into an opcode that is invalid in 64-bit mode and moves the window above the heap; direct jumps to it trap into its record. A forked child finds that record through fa_evicted_find(). An evicted instruction that is jumped to 16 times gets its bytes back from fa_ev_undo() where that helps: an integer instruction, or one of ours that had a jump of its own.
+ *
+ * \section unpatched Instructions that stay unpatched
+ *
+ * What eviction cannot fix traps on every execution and is reported in `/proc/fakeavx/unpatched` (fa_report_unpatched()). After 16 traps fakeavx patches the ways in instead. fa_divert() patches the instruction before it, when that one is 5 bytes or longer and falls straight into it (fa_find_divert() decides where it starts). fa_retarget() rewrites the jumps out of translated code that lead to it, so they go to a translation instead (\ref exits). An instruction reached only by a `ret`, such as the one right after a `call`, still traps.
+ *
+ * \section first First executions
+ *
+ * Patching needs a serializing IPI on every CPU between its steps, which fa_sync() skips while the process has a single thread. Every site translated on a first trap is remembered per file (fa_warm_note()), and the first trap of a later process in that file translates the whole list at once (fa_warm_up(), \ref warm).
+ *
+ * \section groups Topics
+ *
+ * - \ref trap
+ * - \ref region
+ * - \ref cache
+ * - \ref patch
+ * - \ref evict
+ * - \ref exits
+ * - \ref warm
+ * - \ref proc
+ * - \ref cpuid
+ * - \ref types
+ * - \ref consts
+ *
+ * The interactive explainer (diagrams, the stub-window explorer, measured results) is the page this reference is published with.
+ */
+
+/**
+ * \defgroup trap Trap path
+ *
+ * Where a \#UD from user code arrives, and how it ends: at a stub, re-executed, or as SIGILL.
+ *
+ * Files: `kmod/main.c`
+ */
+
+/**
+ * \fn static int fa_die (struct notifier_block *nb, unsigned long val, void *data)
+ * \ingroup trap
+ *
+ * The die notifier that sees every invalid-opcode trap first.
+ *
+ * Registered with priority `INT_MAX`. It ignores anything but `DIE_TRAP` with `X86_TRAP_UD`, from 64-bit user mode with interrupts enabled.
+ *
+ * <b>Fast path</b>, inside the notifier chain's RCU section: look up the trapping rip in the process's record table, check that memory still holds the bytes the record describes and that the thread has a state block, and set `regs->ip` to the record's stub. Traps at unpatched instructions are counted; from the 16th on they go to the slow path while fa_divert() has not been tried yet, or while region exits that lead to the instruction wait for fa_retarget(). Traps at evicted instructions that an undo would help are counted too; the 16th goes to the slow path, for fa_ev_undo().
+ *
+ * <b>Slow path</b>: leave the RCU section, enable interrupts, call fa_slow().
+ *
+ * \param[in] nb the registered notifier block
+ * \param[in] val the die event; only `DIE_TRAP` is handled
+ * \param[in] data `struct die_args`: registers and trap number
+ *
+ * \return `NOTIFY_STOP` when fakeavx handled the trap; `NOTIFY_DONE` otherwise, and the kernel delivers SIGILL.
+ *
+ * \note Leaving the RCU section is sound only because `NOTIFY_STOP` makes `notifier_call_chain()` stop without looking at the chain again. `fa_inflight` keeps the module loaded meanwhile.
+ *
+ * \sa fa_slow(), fa_tr
+ */
+
+/**
+ * \fn static void fa_slow (struct pt_regs *regs)
+ * \ingroup trap
+ *
+ * Sleepable part of the \#UD handler: translate, patch, or decide the trap is not ours.
+ *
+ * Gets or creates the process's fa_mm (fa_mm_get()) and remembers which file the instruction belongs to (fa_note_file()). A VEX instruction marks that file as using AVX, except in a process started with `FAKEAVX=avx2`: it was told AVX is there, so its AVX code says nothing about the file. Then it takes `fm->lock` and reads the instruction again. If that is a jump by now (another thread or warm-up patched it), it only makes sure the thread has a state block.
+ *
+ * If no record matches memory: an encoding the decoder rejects is first looked up as an eviction left by a parent process (fa_evicted_find()); otherwise it is logged as unsupported and gets a record with stub 0 (SIGILL). `xgetbv` with ecx = 0 is answered with XCR0 = 7. Anything else: the file's warm-up list is translated first (fa_warm_up()), which usually covers ip too, and what is left gets a region (fa_translate_region()). A first trap translated this way goes on the file's warm-up list (fa_warm_note(), after `fm->lock` is dropped).
+ *
+ * With a record: undo an eviction that is entered directly too often (fa_ev_undo(), tried once), try fa_divert() once for an unpatched instruction that keeps trapping, aim the region exits that lead to it at a translation (fa_retarget()), make sure the thread has a state block (fa_thread_setup()), and point `regs->ip` at the stub.
+ *
+ * \param[in,out] regs the trapping user registers
+ *
+ * Nothing. When `regs->ip` is left unchanged the instruction runs again, and the next trap acts on what was recorded here.
+ *
+ * \sa fa_die(), fa_translate_region(), fa_warm_up(), fa_retarget()
+ */
+
+/**
+ * \fn static struct fa_tr * fa_translate_region (struct fa_mm *fm, unsigned long ip, const u8 *buf, int nread, unsigned long via)
+ * \ingroup trap
+ *
+ * Build a region around ip, copy it into the code cache, and give its instructions entries and jumps.
+ *
+ * Builds the region with fa_region_build(), trying three ways in turn: with borrowed registers, without, and as a single instruction. The body goes into a code cache region within rel32 reach of ip (fa_region_get()).
+ *
+ * Code that is not read-only and file-backed (JIT output, writable memory) always gets a single instruction. A translation is checked only against the bytes of the instruction it starts at, and a JIT rewrites code in place: a region would keep running its old copy of the instructions after that one (`tests/guest/jit_test`).
+ *
+ * Just before the body is written, fa_exits_aim() points its exits at the translations of instructions known to keep trapping; just after, fa_exits_note() remembers the other exits that lead to an AVX instruction, for fa_retarget().
+ *
+ * Entries (fa_make_entry()) are made highest address first: a short instruction borrows bytes from the one after it, which therefore has to reach its final form first. A short instruction whose successor is not settled yet is left for a later trap. With `lazy` on (the default) only these AVX instructions get an entry now: ip, the sites of the warm-up list being translated (fa_warm_known()), and the instruction right after a short one that has an entry, whose bytes its jump borrows or which it may evict. The others run inside the region and are rarely entered directly; one that is traps then and gets a region of its own.
+ *
+ * Last, an AVX instruction that could not be patched gets an earlier integer instruction of the same block, 5 bytes or longer, patched instead. With via, the instruction at via gets an entry even where it cannot be patched, since fa_retarget() jumps to it.
+ *
+ * \param[in] fm the process
+ * \param[in] ip the trapping address
+ * \param[in] buf,nread the bytes read at ip
+ * \param[in] via 0, or an earlier instruction that falls through to ip (from fa_divert() or fa_retarget()): the region starts there
+ *
+ * \return The record for ip (or for via), or NULL on failure or if a region from via does not run into ip. A record with stub 0 means the instruction is unsupported.
+ *
+ * \note Called with `fm->lock` held.
+ *
+ * \sa fa_make_entry(), fa_region_build(), fa_exits_aim(), fa_tr
+ */
+
+/**
+ * \fn static int fa_divert (struct fa_mm *fm, unsigned long ip, struct fa_tr *tr)
+ * \ingroup trap
+ *
+ * Patch the instruction before an unpatchable one, once it has trapped 16 times.
+ *
+ * Reads up to 64 KB of the <em>file</em> before ip (memory has patches, which change instruction lengths), asks fa_find_divert() for an instruction that falls straight through to ip, checks that memory still matches the file there, and translates a region that starts at it (fa_translate_region() with `via`). It succeeds only if that instruction got a jump.
+ *
+ * \param[in] fm the process
+ * \param[in] ip the instruction that keeps trapping
+ * \param[in] tr its record
+ *
+ * \return `FA_DV_OK`, or why not: `NOSYNC`, `DESYNC`, `NOLONG`, `AMBIG` (from fa_find_divert()), `FILE`, `TAKEN`, `CHANGED`, `REGION`, `PATCH`. Shown in `/proc/fakeavx/unpatched`.
+ *
+ * \note Called with `fm->lock` held.
+ *
+ * This helps only the path that falls into ip. Jumps to ip from translated code are region exits, handled by fa_retarget().
+ *
+ * \sa fa_find_divert(), fa_report_unpatched(), fa_retarget()
+ */
+
+/**
+ * \defgroup region Regions and translation
+ *
+ * OS-independent code shared by the module, the helper blob and the userspace tests.
+ *
+ * Files: `core/`
+ */
+
+/**
+ * \fn int fa_region_build (struct fa_rgn *r)
+ * \ingroup region
+ *
+ * Decode and translate the code reachable from r-&gt;entry_ip into one body.
+ *
+ * Walks forward from the entry and follows direct branches within 4 KB (`FA_RG_SPAN`), up to 96 instructions (`FA_RG_ITEMS`). Instructions fakeavx handles are translated with fa_translate(). Integer and legacy SSE instructions that fa_decode_int() or fa_decode_sse() accept are copied, with a rip-relative operand fixed up. Branches inside the region are aimed at the body, so loops stay in the cache.
+ *
+ * Then it chooses registers to borrow (`r->map`): XMM registers the region's own code never names hold upper halves and scratch values. A block that stops ends with a link back to guest code.
+ *
+ * \param[in,out] r fa_rgn: read callback, entry, output buffer and addresses in; items, length and register map out
+ *
+ * \return 0, or &lt;0 if nothing could be built.
+ *
+ * \note The body runs with `r->map` in force, so it must be entered through an entry stub (fa_emit_entry()) aimed at `out_addr + it[i].off`.
+ *
+ * \sa fa_rgn, fa_regmap, fa_emit_entry()
+ */
+
+/**
+ * \fn int fa_decode (const u8 *code, u32 avail, u64 rip, struct fa_insn *in)
+ * \ingroup region
+ *
+ * Decode one instruction fakeavx handles: VEX (AVX, AVX2), POPCNT, legacy SSE4.1 and SSE4.2, XGETBV.
+ *
+ * \param[in] code the instruction bytes
+ * \param[in] avail how many are readable (at most 15)
+ * \param[in] rip its guest address
+ * \param[out] in the decoded instruction
+ *
+ * \return 0 on success, &lt;0 if fakeavx does not handle it (the caller lets SIGILL happen).
+ *
+ * \note Rejects every byte eviction writes (06 07 0e 16 17 1e 1f 27 2f 37 3f 60 61) whatever follows it; checked exhaustively, as are fa_decode_int() and fa_decode_sse().
+ *
+ * \sa fa_translate()
+ */
+
+/**
+ * \fn int fa_translate (const struct fa_insn *in, const struct fa_env *env)
+ * \ingroup region
+ *
+ * Emit the SSE4.1 sequence, or a helper call, for one decoded instruction.
+ *
+ * Writes code that will run at `env->out_addr`. A 256-bit operation is done per half: the low half in the real xmm register, the high half in the register `env->map` assigns, or in the state block at `%gs:FA_ST_HI + 16·n`.
+ *
+ * Operations without a short SSE form call the helper blob: `FA_BLOB_HELPER`, or `FA_BLOB_HELPER_LEAN` for integer-only helpers (pcmpXstrX, pcmpgtq, crc32), which saves no xmm register. With `env->no_sse41` (an SSSE3-only host) no SSE4.1 instruction is emitted.
+ *
+ * \param[in] in the decoded instruction
+ * \param[in] env fa_env: output buffer, its guest address, blob address, register map, flags
+ *
+ * \return The length of the code, or &lt;0 if unsupported. It ends with a jump back to `rip + len` unless `env->no_jmp` is set.
+ *
+ * \sa fa_region_build(), fa_env, FA_ST_HI, FA_BLOB_HELPER
+ */
+
+/**
+ * \fn int fa_decode_int (const u8 *code, u32 avail, u64 ip, struct fa_int *o)
+ * \ingroup region
+ *
+ * Whitelist decoder for the integer instructions a region may carry along.
+ *
+ * Says yes only to encodings it fully understands (length, branch target, rip-relative operand) and that cannot touch xmm registers or \%gs. Result kinds: `FA_I_PLAIN` (copy, fixing a rip-relative disp32), `FA_I_JCC`, `FA_I_JMP`.
+ *
+ * \param[in] code,avail the bytes
+ * \param[in] ip their guest address
+ * \param[out] o kind, length, condition, disp offset, target
+ *
+ * \return 0 if a region can relocate the instruction; anything else ends the region.
+ *
+ * \sa fa_decode_sse(), fa_region_build()
+ */
+
+/**
+ * \fn int fa_decode_sse (const u8 *code, u32 avail, u64 ip, struct fa_int *o, u16 *xmm)
+ * \ingroup region
+ *
+ * Like fa_decode_int(), for legacy SSE, SSE2, SSE3, SSSE3 and MMX instructions.
+ *
+ * Also returns the xmm registers the instruction may use, so the region does not borrow them.
+ *
+ * \param[in] code the instruction bytes
+ * \param[in] avail how many are readable (at most 15)
+ * \param[in] ip its guest address
+ * \param[out] o kind, length, condition, disp offset, target
+ * \param[out] xmm mask of xmm registers it may use
+ *
+ * \return 0 if a region can carry it.
+ *
+ * \sa fa_decode_int()
+ */
+
+/**
+ * \fn int fa_emit_entry (u8 *out, u64 at, const struct fa_regmap *map, u64 target)
+ * \ingroup region
+ *
+ * Emit an entry stub: take over the borrowed registers, then jump into the body.
+ *
+ * The stub saves the guest's values of the registers the region borrows in `FA_ST_SAVE`, loads the upper halves the region keeps in registers from `FA_ST_HI`, and jumps to `target`. Every exit from the body does the reverse.
+ *
+ * \param[out] out buffer
+ * \param[in] at guest address the stub will run at
+ * \param[in] map the region's fa_regmap, or NULL
+ * \param[in] target where in the body to continue
+ *
+ * \return The stub's length (at most `FA_ENTRY_MAX`, 340 bytes).
+ *
+ * \sa fa_regmap, FA_ST_HI
+ */
+
+/**
+ * \fn int fa_find_divert (const u8 *buf, u64 base, u32 n, u64 ip, u64 *x)
+ * \ingroup region
+ *
+ * Find an instruction of 5 bytes or more that falls straight through to ip.
+ *
+ * x86 cannot be decoded backwards, so the guess is checked from three sides. Decoding starts at a function start and must arrive exactly at ip. A function start is a 16-byte boundary with padding in front of it: int3 from LLVM, or from GCC's assembler a run of the canonical multi-byte nops (`0f 1f ...`, at least one of them long) that ends exactly on the boundary. The two function starts before it must lead to the same candidate. Everything from the candidate to ip must be instructions a region accepts, with no call or unconditional jump.
+ *
+ * Checked against objdump (`tests/divert_check.c`): over Claude Code, Bun and Node, 23,670 answers, none wrong; with GCC's padding too, 528,634 answers over the 173 binaries of a whole Linux system that have such instructions, none wrong.
+ *
+ * \param[in] buf,base,n file bytes, and the guest address of `buf[0]`
+ * \param[in] ip the unpatchable instruction
+ * \param[out] x the candidate
+ *
+ * \return `FA_DV_OK`, `FA_DV_NOSYNC`, `FA_DV_DESYNC`, `FA_DV_NOLONG` or `FA_DV_AMBIG`.
+ *
+ * \sa fa_divert()
+ */
+
+/**
+ * \defgroup cache Code cache
+ *
+ * Read+exec anonymous mappings in the process that hold region bodies, entry stubs and the helper blob.
+ *
+ * Files: `kmod/main.c`
+ */
+
+/**
+ * \fn static struct fa_region * fa_region_get (struct fa_mm *fm, unsigned long ip)
+ * \ingroup cache
+ *
+ * A code cache region that starts with the helper blob, within rel32 reach of ip.
+ *
+ * Reuses a region within ±2 GB that still has room for a body and 96 entries. Otherwise it maps a new 4 MB region at ip ± i·32 MB (i up to 57), keeping 1 GB clear above the heap. As a last resort it maps one anywhere; sites served from there are never patched.
+ *
+ * \param[in] fm the process
+ * \param[in] ip the instruction the region is for
+ *
+ * \return The region, or NULL.
+ *
+ * \sa fa_region_map_why(), fa_region
+ */
+
+/**
+ * \fn static struct fa_region * fa_region_map_why (struct fa_mm *fm, unsigned long addr, unsigned long size, bool blob, int *why)
+ * \ingroup cache
+ *
+ * Map a new read+exec anonymous region, at addr if given, with the helper blob copied in if asked.
+ *
+ * With an address it uses `MAP_FIXED_NOREPLACE` and first checks `fa_addr_ok()`: not below 1 MB, clear of the heap (1 GB for blob regions, 16 MB for short-patch windows) and of the stack. At most 2048 regions per process (`FA_MAX_REGIONS`).
+ *
+ * \param[in] fm the process: its fa_mm
+ * \param[in] addr 0 for anywhere
+ * \param[in] size bytes
+ * \param[in] blob copy the helper blob to the start
+ * \param[out] why an FW_* reasons on failure (optional)
+ *
+ * \return The region, or NULL.
+ *
+ * \sa fa_window_get(), FW_* reasons
+ */
+
+/**
+ * \fn static struct fa_region * fa_window_get (struct fa_mm *fm, unsigned long lo, unsigned long hi, unsigned long size, unsigned long *addr, int *why)
+ * \ingroup cache
+ *
+ * A stub address in [lo, hi): the window a short instruction's borrowed bytes fix.
+ *
+ * Tries the free space of existing regions first. For a 16 MB window (4-byte instruction) it then maps 256 KB regions at 1 MB steps; for a 64 KB window (3-byte instruction) a 64 KB or 8 KB region at its start.
+ *
+ * \param[in] fm the process: its fa_mm
+ * \param[in] lo,hi the window
+ * \param[in] size bytes needed: `FA_ENTRY_MAX`, or `FA_EV_SIZE` for a stub that carries an fa_ev_rec
+ * \param[out] addr the stub address
+ * \param[out] why an FW_* reason on failure
+ *
+ * \return The region holding `*addr`, or NULL.
+ *
+ * \sa fa_make_entry(), fa_ev_window()
+ */
+
+/**
+ * \fn static unsigned long fa_alloc_in (struct fa_region *r, unsigned long lo, unsigned long hi, unsigned long size)
+ * \ingroup cache
+ *
+ * First free 16-byte-aligned address of r in [lo, hi) with size bytes after it.
+ *
+ * A bump allocator over `r->used`. Code cache space is never freed before the process exits.
+ *
+ * \param[in] r the code cache region (fa_region)
+ * \param[in] lo start of the stub window, 0 if none
+ * \param[in] hi end of the stub window
+ * \param[in] size bytes needed
+ *
+ * \return The address, or 0.
+ *
+ * \sa fa_region
+ */
+
+/**
+ * \defgroup patch Patching
+ *
+ * Turning a translated instruction into a jump, and reporting the ones that could not be.
+ *
+ * Files: `kmod/main.c`
+ */
+
+/**
+ * \fn static struct fa_tr * fa_make_entry (struct fa_mm *fm, struct fa_region *main, const struct fa_rgn *rg, const struct fa_ritem *it, bool may_patch)
+ * \ingroup patch
+ *
+ * Give one instruction of a fresh region its way in: an entry stub, a record, and if possible a jump over it.
+ *
+ * For an instruction shorter than 5 bytes it computes the window that the next instruction's bytes fix and asks fa_window_get() for a stub address there. If that fails and `evict` is on, it tries eviction: fa_ev_next() checks the neighbor, fa_ev_window() picks its new byte(s), an fa_ev_rec is written after the stub, fa_ev_poke() rewrites the neighbor, and on failure the neighbor is put back.
+ *
+ * Without a register map and without a window, the record points straight into the body. The jump is written by fa_patch_site(); an instruction left trapping is reported (fa_report_unpatched()).
+ *
+ * \param[in] fm the process
+ * \param[in] main the region holding the body
+ * \param[in] rg,it the region and the instruction
+ * \param[in] may_patch false: record and entry only
+ *
+ * \return The record, or NULL.
+ *
+ * \note Also creates entries for integer instructions: divert candidates, integer neighbors to evict, and the start of a region built for fa_retarget().
+ *
+ * \sa fa_patch_site(), fa_ev_next()
+ */
+
+/**
+ * \fn static int fa_patch_site (struct fa_mm *fm, struct fa_tr *tr, unsigned long ip, const u8 *bytes)
+ * \ingroup patch
+ *
+ * Replace the instruction with "jmp stub" while other threads may be running it.
+ *
+ * Checks that the stub is within rel32 reach, that for an instruction shorter than 5 bytes the bytes that follow it equal the rest of the displacement (the caller placed the stub so), and that no short patch just before ip borrows its first bytes (fa_borrowed()). fa_write_jmp() then writes the jump.
+ *
+ * \param[in] fm the process: its fa_mm
+ * \param[in,out] tr the record; `bytes` follows memory
+ * \param[in] ip the instruction
+ * \param[in] bytes the 5 bytes at ip now
+ *
+ * \return `FW_OK`, or `FW_REL`, `FW_BYTES`, `FW_BORROWED`, `FW_POKE`.
+ *
+ * \note About 5.7 µs on the T61, almost all of it in the three IPIs and two writes, measured before fa_sync() skipped the IPIs in single-threaded processes. That was 95\% of the first-execution cost of a patched instruction.
+ *
+ * \sa fa_write_jmp(), fa_borrowed(), fa_make_entry()
+ */
+
+/**
+ * \fn static int fa_write_jmp (struct fa_tr *tr, unsigned long ip, const u8 *jmp, int plen)
+ * \ingroup patch
+ *
+ * Write a jump over code that other threads may be running.
+ *
+ * The same scheme as the kernel's `text_poke_bp()`. First make byte 0 trap (a VEX prefix already does; any other instruction gets `c4`), then write the rest of the jump, then `e9`, with fa_sync() after each step. A thread that traps in between is sent to `tr->stub` by the \#UD handler, because `tr->bytes` always matches memory.
+ *
+ * Used for guest instructions (fa_patch_site()) and for region exits in the code cache (fa_retarget()), which get a record of their own for that.
+ *
+ * \param[in,out] tr the record at ip; `bytes` follows memory
+ * \param[in] ip where to write
+ * \param[in] jmp `e9` and the displacement
+ * \param[in] plen how many of its bytes to write: an instruction shorter than 5 bytes only gets its own bytes overwritten
+ *
+ * \return `FW_OK` or `FW_POKE`.
+ *
+ * \sa fa_patch_site(), fa_sync()
+ */
+
+/**
+ * \fn static void fa_sync (void)
+ * \ingroup patch
+ *
+ * Serialize every CPU between the steps of a patch.
+ *
+ * An IPI to every CPU (`on_each_cpu()`). Skipped while the process has a single user of its address space (`mm_users` is 1): patches then go to its private copies of the pages and to its own code cache, no other CPU runs its code, and its own CPU returns to it with `iret`, which serializes. `stat_syncs` and `stat_syncs_skipped` count both cases.
+ *
+ * Timing the slow path in `fakeavx-prof` (QEMU) showed 43\% of it in these IPIs; skipping them, with warm-up, took it from 327 ms to 152 ms.
+ *
+ * \sa fa_write_jmp(), fa_ev_undo()
+ */
+
+/**
+ * \fn static bool fa_patchable (struct fa_mm *fm, unsigned long ip, int len)
+ * \ingroup patch
+ *
+ * May the instruction be overwritten? Only read-only, file-backed text, all in one mapping.
+ *
+ * JITs may copy or checksum their code, so anonymous executable memory is never patched; JIT-emitted instructions trap each time.
+ *
+ * \param[in] fm the process: its fa_mm
+ * \param[in] ip its guest address
+ * \param[in] len the instruction's length
+ */
+
+/**
+ * \fn static bool fa_borrowed (struct fa_mm *fm, unsigned long ip)
+ * \ingroup patch
+ *
+ * Does a short patch 3 or 4 bytes before ip use ip's first bytes as its displacement?
+ *
+ * True if there is an `e9` there whose target lies in a code cache region (anonymous, executable, not writable). It is derived from memory, so it also holds for patches inherited over `fork()`. Nothing overlapping those bytes may be patched, or that jump would silently change its target.
+ *
+ * \param[in] fm the process: its fa_mm
+ * \param[in] ip its guest address
+ *
+ * \sa fa_patch_site(), fa_ev_next()
+ */
+
+/**
+ * \fn static u32 fa_report_unpatched (struct fa_mm *fm, unsigned long ip, const u8 *bytes, int len, int why, unsigned long lo, unsigned long hi)
+ * \ingroup patch
+ *
+ * Say which instruction will trap on every execution, and why.
+ *
+ * A rate-limited kernel log line, and an entry among the last 64 in `/proc/fakeavx/unpatched`: program, file and offset, bytes, reason, the window and the heap, later the trap count and the divert outcome.
+ *
+ * \param[in] fm the process: its fa_mm
+ * \param[in] ip its guest address
+ * \param[in] bytes the instruction's bytes
+ * \param[in] len the instruction's length
+ * \param[in] why an FW_* reason (Constants and parameters)
+ * \param[in] lo start of the stub window, 0 if none
+ * \param[in] hi end of the stub window
+ *
+ * \return The entry's sequence number, used to count traps there.
+ *
+ * \sa FW_* reasons
+ */
+
+/**
+ * \defgroup evict Eviction
+ *
+ * Optimization P3.0: when a short instruction's window is unusable, rewrite the next instruction's first byte(s).
+ *
+ * Files: `kmod/main.c`
+ */
+
+/**
+ * \fn static struct fa_tr * fa_ev_next (struct fa_mm *fm, struct fa_region *main, const struct fa_rgn *rg, const struct fa_ritem *it, const u8 *cur, int *kind)
+ * \ingroup evict
+ *
+ * May the instruction after it be evicted?
+ *
+ * It must follow it in the same block of the region, its first bytes must be borrowed by nothing (fa_borrowed()), and its own jump, if it is short, must not be what leads a forked child to another eviction record.
+ *
+ * An instruction of ours already has a record and entry; it is checked against its record, which follows memory (it is usually patched already). An integer instruction the region carries is checked against the bytes the region read, and gets a record and entry here.
+ *
+ * \param[in] fm the process: its fa_mm
+ * \param[in] main the code cache region holding the body
+ * \param[in] rg the region being hooked up (fa_rgn)
+ * \param[in] it the short instruction
+ * \param[in] cur the 5 bytes from `it->ip`
+ * \param[out] kind `FA_EV_OURS` or `FA_EV_INT`
+ *
+ * \return The next instruction's record, or NULL.
+ *
+ * \sa fa_ev_window(), fa_make_entry()
+ */
+
+/**
+ * \fn static struct fa_region * fa_ev_window (struct fa_mm *fm, unsigned long ip, int len, unsigned long *addr, u8 *nb)
+ * \ingroup evict
+ *
+ * Find a stub address by choosing the next instruction's new byte(s).
+ *
+ * The displacement's top byte (4-byte instruction) or top 16 bits (3-byte instruction) is chosen among the values fa_ev_ok() allows. The free space of existing regions is searched first, by arithmetic only; then up to 32 candidates starting above `brk` + 16 MB are tried with fa_window_get().
+ *
+ * \param[in] fm the process: its fa_mm
+ * \param[in] ip,len the short instruction
+ * \param[out] addr the stub address
+ * \param[out] nb the byte(s) to write over the next instruction
+ *
+ * \return The region, or NULL.
+ *
+ * \sa fa_ev_ok(), fa_ev_poke()
+ */
+
+/**
+ * \fn static bool fa_ev_ok (unsigned int h, int len)
+ * \ingroup evict
+ *
+ * Can h be the displacement's top byte (len 4) or top two bytes (len 3)?
+ *
+ * Its low byte must be one of the 13 opcodes that are invalid in 64-bit mode and are not prefixes: 06 07 0e 16 17 1e 1f 27 2f 37 3f 60 61. 0x62 is left out (EVEX). For len 3 the top byte must stay below 0x80, so the window lies above the instruction.
+ *
+ * \param[in] h candidate top byte (len 4) or top 16 bits (len 3) of the displacement
+ * \param[in] len the instruction's length
+ */
+
+/**
+ * \fn static int fa_ev_poke (struct fa_tr *ntr, unsigned long nip, const u8 *nb, int nf)
+ * \ingroup evict
+ *
+ * Write the next instruction's new first byte(s).
+ *
+ * Byte 0 first: once it is an invalid opcode the instruction traps, whatever byte 1 holds. The record is updated and an IPI sent after each byte.
+ *
+ * \param[in,out] ntr the next instruction's record
+ * \param[in] nip its address
+ * \param[in] nb,nf the new bytes and how many (1 or 2)
+ *
+ * \return `FW_OK` or `FW_POKE`.
+ */
+
+/**
+ * \fn static struct fa_tr * fa_evicted_find (struct fa_mm *fm, unsigned long ip, const u8 *buf, int n)
+ * \ingroup evict
+ *
+ * Recover the record of an evicted instruction in a process that lacks it (a fork child).
+ *
+ * Looks for a jump 4 or 3 bytes before ip whose target lies in the code cache, reads the fa_ev_rec at `target + FA_EV_OFF`, and checks magic, ip, sip, slen, nf, len, kind, and that the entry lies in the code cache. Then it stores a record for ip.
+ *
+ * \param[in] fm the process: its fa_mm
+ * \param[in] ip its guest address
+ * \param[in] buf the bytes read at ip
+ * \param[in] n how many bytes buf holds
+ *
+ * \return The new record, or NULL (the trap then ends in SIGILL as before).
+ *
+ * \sa fa_ev_rec, fa_slow()
+ */
+
+/**
+ * \fn static bool fa_ev_undoable (int kind, u8 first)
+ * \ingroup evict
+ *
+ * Would giving an evicted instruction its bytes back help, once it is entered directly too often?
+ *
+ * An integer instruction never trapped before eviction, so yes. One of ours whose first byte was `e9` had its own jump, which eviction took and an undo gives back, so yes. One of ours without a jump trapped on direct entry anyway: undoing would only make the short instruction before it trap as well.
+ *
+ * \param[in] kind `FA_EV_INT` or `FA_EV_OURS`
+ * \param[in] first its first byte before eviction
+ *
+ * \return Whether fa_ev_undo() should run; kept in fa_tr::ev_undo, and recomputed from the record after fork().
+ */
+
+/**
+ * \fn static void fa_ev_undo (struct fa_mm *fm, unsigned long ip, struct fa_tr *tr)
+ * \ingroup evict
+ *
+ * Give an evicted instruction its bytes back after 16 direct jumps into it, where that helps.
+ *
+ * Only when fa_ev_undoable() says so: an integer instruction then runs as it is again, and one of ours that had a jump of its own (byte 0 `e9`) gets that jump back. One of ours without a jump trapped on direct entry anyway, so it stays evicted. Tried once: if it fails the instruction stays evicted.
+ *
+ * The short instruction before it traps by nature, so it can always go back to trapping. Order: its byte 0 becomes `c4` (a VEX prefix, which traps whatever follows), its other bytes come back, the evicted instruction's bytes come back (last first, so a jump is complete before its `e9` returns), then the short instruction's byte 0. fa_sync() follows each write.
+ *
+ * The short instruction's record follows memory at every step, so a thread that traps in between, or after a failed write, still lands on its stub. A forked child that lacks that record gets one, made from the stub address the eviction record follows. Afterwards the short instruction is reported with reason `FW_EVHOT`.
+ *
+ * \param[in] fm the process: its fa_mm
+ * \param[in] ip the evicted instruction
+ * \param[in,out] tr its record
+ *
+ * \note Called with `fm->lock` held.
+ *
+ * \sa fa_ev_rec, fa_ev_undoable(), fa_report_unpatched()
+ */
+
+/**
+ * \defgroup exits Region exits
+ *
+ * Jumps out of translated code that lead to an instruction that keeps trapping, aimed at a translation instead.
+ *
+ * A region leaves for code it does not contain with a jump to the guest address. When that address is an AVX instruction that could not be patched, or integer code that runs into one within FA_RT_INT instructions, every pass through the exit traps, and fa_divert() cannot help: the exit does not go through the instruction it patches. Typically a function's `vzeroupper; ret` tail, reached by a loop's conditional jumps from beyond what the region took in.
+ *
+ * The exits are remembered when the region is built (fa_exits_aim(), fa_exits_note()). Once the instruction has trapped FA_DIVERT_HITS times without a patch, fa_retarget() rewrites them to jump to its translation, or to a region built from the integer code before it. Regions built later are aimed there from the start.
+ *
+ * The translation is then entered without the check of the instruction's bytes that a trap makes, the way a region runs its copy of the code it took in. So, as for a region, only read-only file-backed text, in the same mapping as the region's start.
+ *
+ * Measured in QEMU: `tests/guest/unpatched_test`'s tail reached only by a far jump traps 15 times in 100,000 calls (99,998 with `retarget=0`); the bench kernels trapping on every call with the address space around them taken as in Bun, 4 → 1.
+ *
+ * Files: `kmod/main.c`
+ */
+
+/**
+ * \fn static void fa_retarget (struct fa_mm *fm, unsigned long ip, struct fa_tr *tr)
+ * \ingroup exits
+ *
+ * The instruction at ip keeps trapping: make the region exits that lead to it jump to a translation of their target.
+ *
+ * Takes the exits remembered for ip out of fa_mm::exits and marks the record (fa_tr::rt_done), so that regions built later aim their exits past it (fa_exits_aim()). For each exit whose jump in the code cache still goes to its original target: an exit to ip itself jumps to ip's stub; an exit to integer code before it jumps to that code's translation, built now if there is none (fa_translate_region() with `via`). The jump is rewritten with fa_write_jmp(), with a record at the exit address so that a thread meeting the jump half-written is sent to the same place.
+ *
+ * \param[in] fm the process
+ * \param[in] ip the instruction
+ * \param[in,out] tr its record, checked against memory
+ *
+ * \note Called from fa_slow() with `fm->lock` held, once the instruction has trapped FA_DIVERT_HITS times. `stat_retargeted` counts the exits rewritten.
+ *
+ * \sa fa_exits_note(), fa_divert()
+ */
+
+/**
+ * \fn static void fa_exits_aim (struct fa_mm *fm, const struct fa_rgn *rg, unsigned long addr)
+ * \ingroup exits
+ *
+ * A region was built at addr and is not in the cache yet: find its exits that lead to an AVX instruction, and aim them at a translation where it is known to keep trapping.
+ *
+ * Considers an exit only with `retarget` and `patch` on, when its target is in the read-only file mapping that holds the region's start, its jump is `e9` (in rel32 reach) and aims at the target, the target is not patched, and fa_avx_at() finds an AVX instruction there that is not patched either. If that instruction has fa_tr::rt_done set and the target has a current translation (fa_tr_current()), the jump in `fm->buf` is aimed at its stub. Otherwise the AVX instruction is noted in fa_mm::rt_avx, for fa_exits_note().
+ *
+ * \param[in] fm the process
+ * \param[in] rg the region; fa_rgn::exits says where its exits are
+ * \param[in] addr where its body will be
+ *
+ * \sa fa_exits_note(), fa_retarget()
+ */
+
+/**
+ * \fn static void fa_exits_note (struct fa_mm *fm, const struct fa_rgn *rg, unsigned long addr)
+ * \ingroup exits
+ *
+ * The region is in the cache now: remember the exits fa_exits_aim() noted, under their AVX instruction.
+ *
+ * Each becomes an fa_exit (the address of its jump, and its target) on the list fa_mm::exits holds for that instruction.
+ *
+ * \param[in] fm the process
+ * \param[in] rg the region
+ * \param[in] addr where its body is
+ *
+ * \sa fa_retarget()
+ */
+
+/**
+ * \fn static unsigned long fa_avx_at (unsigned long ip, unsigned long hi)
+ * \ingroup exits
+ *
+ * The AVX instruction at ip, or the one that ip runs into over at most FA_RT_INT plain integer instructions.
+ *
+ * Plain means decoded by fa_decode_int() or fa_decode_sse() as `FA_I_PLAIN`: no jump, call or return. `xgetbv` does not count.
+ *
+ * \param[in] ip where an exit lands
+ * \param[in] hi the end of its mapping
+ *
+ * \return Its address, or 0.
+ */
+
+/**
+ * \fn static struct fa_tr * fa_tr_current (struct fa_mm *fm, unsigned long ip)
+ * \ingroup exits
+ *
+ * ip's translation record, if it has a stub and memory still holds the bytes the record describes.
+ *
+ * \return The record, or NULL.
+ */
+
+/**
+ * \defgroup warm Warm-up
+ *
+ * Translating a file's known sites at once, the first time a process traps in it.
+ *
+ * Every instruction a first trap translates is remembered per file, as its offset (fa_warm_note()). `tools/fakeavx-cpuid save` keeps the lists with the cpuid sites, as `warm:` lines, and gives them back after a reboot. The first time a process traps in a file with a list, all of it is translated and patched at once (fa_warm_up()), so the process does not trap for each, and usually while it has a single thread, when patching needs no IPIs (fa_sync()).
+ *
+ * Only offsets are stored, never code: a bad list can cost time but cannot put anything into a process. Each offset must still decode as a translatable instruction, and a list applies only to the file exactly as it was recorded (fa_fid: inode, change time, size). The change time cannot be set back, so any rewrite of the file drops its list (`stat_warm_stale`).
+ *
+ * Measured in QEMU with `fakeavx-prof`: first-execution traps 2,288 → 1,329 (the rest are `xgetbv`), 960 of 984 sites warmed; module parameter `warm`, `tests/qemu/warm-test.sh`.
+ *
+ * Files: `kmod/main.c`
+ */
+
+/**
+ * \fn static bool fa_warm_up (struct fa_mm *fm, unsigned long ip)
+ * \ingroup warm
+ *
+ * The process traps in this file for the first time: translate every site on its list.
+ *
+ * Does nothing without `warm` and `patch`, for a file without a list, or for a file this process has warmed already (fa_mm::warmed). A list whose file no longer matches its fa_fid is dropped. Each site must still be in an executable, read-only mapping of the same file at the same offset, not translated yet, and decode as an instruction fakeavx translates; it then gets fa_translate_region(). fa_mm::warm_offs holds the list meanwhile, so that its sites get entries even inside another site's region (fa_warm_known()).
+ *
+ * \param[in] fm the process
+ * \param[in] ip the first trap in the file
+ *
+ * \return Whether it translated anything.
+ *
+ * \note Called from fa_slow() with `fm->lock` held, before ip itself is translated. `stat_warmed` counts the sites, `stat_ns_warm` the time.
+ */
+
+/**
+ * \fn static void fa_warm_note (unsigned long ip)
+ * \ingroup warm
+ *
+ * A first trap at ip was translated: add it to its file's list.
+ *
+ * Only for an executable, read-only file mapping (fa_warm_file()) of a file fa_note_file() knows. At most FA_MAX_WARM sites per file.
+ *
+ * \note Called from fa_slow() after `fm->lock` is dropped.
+ *
+ * \sa fa_warm_add()
+ */
+
+/**
+ * \fn static void fa_warm_add (struct fa_file *ff, const struct fa_fid *fid, u64 off)
+ * \ingroup warm
+ *
+ * Add a file offset to the list, starting a new list if the file is not the one the old list was recorded for.
+ *
+ * \note `fa_sites_lock` held.
+ */
+
+/**
+ * \fn static bool fa_warm_known (struct fa_mm *fm, unsigned long ip)
+ * \ingroup warm
+ *
+ * Is ip one of the sites fa_warm_up() is translating? A binary search in fa_mm::warm_offs.
+ */
+
+/**
+ * \fn static struct fa_fid fa_fid_of (struct inode *inode)
+ * \ingroup warm
+ *
+ * What a file is now: inode number, size and change time, compared with fa_fid_eq().
+ */
+
+/**
+ * \defgroup proc Processes and threads
+ *
+ * Per-process state, opt-in, and the per-thread state block behind \%gs.
+ *
+ * Files: `kmod/main.c`
+ */
+
+/**
+ * \fn static struct fa_mm * fa_mm_get (struct mm_struct *mm)
+ * \ingroup proc
+ *
+ * Find or create the per-process state for an address space.
+ *
+ * Allocates an fa_mm with its record table, region list, state-block pools and translation buffers. Whether the process is handled comes from the `policy` parameter and the `FAKEAVX` environment variable (fa_env_opt_in()). An MMU notifier frees it when the address space goes away.
+ *
+ * \return The state, or NULL if it could not be allocated.
+ *
+ * \sa fa_mm, fa_env_opt_in()
+ */
+
+/**
+ * \fn static int fa_env_opt_in (struct mm_struct *mm)
+ * \ingroup proc
+ *
+ * What the environment the process was exec'ed with says.
+ *
+ * `FAKEAVX=0` → -1, leave it alone. Unset → 0, up to `policy`. `FAKEAVX=1` → 1, handle it; CPUID reports AVX if the binary is known to use it. `FAKEAVX=sse4` → 2, CPUID never reports AVX. `FAKEAVX=avx2` → 3, CPUID always reports AVX and AVX2.
+ */
+
+/**
+ * \fn static bool fa_thread_setup (struct fa_mm *fm)
+ * \ingroup proc
+ *
+ * Make sure the current thread has a state block behind \%gs.
+ *
+ * Takes a 4 KB block from the process's pool and sets the thread's user GS base to it, through `MSR_KERNEL_GS_BASE` while in the kernel. The block layout is FA_ST_HI.
+ *
+ * \param[in] fm the process: its fa_mm
+ *
+ * \return false if no block could be had (the trap then ends in SIGILL).
+ *
+ * \sa FA_ST_HI, fa_new_task()
+ */
+
+/**
+ * \fn static int fa_new_task (struct kprobe *kp, struct pt_regs *regs)
+ * \ingroup proc
+ *
+ * kprobe on wake_up_new_task(): a new thread must not share its creator's state block.
+ *
+ * Runs in atomic context in the creator, before the new thread first runs, and gives it its own block from the pool. A workqueue refills the pool when fewer than 32 blocks are free.
+ *
+ * \sa fa_task_exit(), fa_thread_setup()
+ */
+
+/**
+ * \fn static int fa_task_exit (struct kprobe *kp, struct pt_regs *regs)
+ * \ingroup proc
+ *
+ * kprobe on do_exit(): return the thread's state block to the pool.
+ *
+ * \sa fa_new_task()
+ */
+
+/**
+ * \defgroup cpuid CPUID
+ *
+ * Answering cpuid in the CPU's place through uprobes.
+ *
+ * Files: `kmod/main.c`
+ */
+
+/**
+ * \fn static int fa_cpuid_handler (struct uprobe_consumer *uc, struct pt_regs *regs)
+ * \ingroup cpuid
+ *
+ * uprobe handler on a cpuid instruction: answer in the CPU's place.
+ *
+ * Runs the real cpuid, then adds to it. Leaf 1 ecx always gains SSE4.1, SSE4.2 and POPCNT (bits 19, 20, 23). If AVX is to be reported (the file was seen executing VEX code, or the process runs with `FAKEAVX=avx2`), leaf 1 ecx also gains XSAVE, OSXSAVE and AVX (bits 26 to 28), leaf 7 ebx gains AVX2 (bit 5), and leaf 0's maximum is raised to 7. Then it skips the instruction (`regs->ip += 2`).
+ *
+ * A program that can do without AVX is faster on its own SSE code than on translated AVX, which is why AVX is only reported to binaries that use it anyway.
+ *
+ * \param[in] uc embedded in the site's `struct fa_site`
+ * \param[in,out] regs eax/ecx in; eax, ebx, ecx, edx and ip out
+ *
+ * \return 0.
+ *
+ * AVX that a `FAKEAVX=avx2` process executes does not mark its file (see fa_slow()). Before that rule, one such run of Claude Code marked it for good, and its JavaScript JIT then wrote AVX code that traps on every execution: about 300,000 traps per start in a VM.
+ *
+ * \note The third argument, `__u64 *data`, exists from Linux 6.13; `FA_UPROBE_DATA_ARG` in `kmod/compat.h` adds it where it does.
+ *
+ * \sa fa_note_file(), fa_scan_file()
+ */
+
+/**
+ * \fn static void fa_note_file (unsigned long ip, bool vex)
+ * \ingroup cpuid
+ *
+ * A handled process hit an instruction it lacks at ip: remember the file it belongs to.
+ *
+ * Marks the file as using AVX if the instruction was VEX-encoded (fa_slow() passes false for a process started with `FAKEAVX=avx2`), and, the first time (with `autocpuid` on), looks for the file's cpuid instructions with fa_scan_file().
+ *
+ * \param[in] ip its guest address
+ * \param[in] vex true if it was VEX-encoded (the binary uses AVX)
+ */
+
+/**
+ * \fn static int fa_scan_file (struct fa_file *ff, struct file *file)
+ * \ingroup cpuid
+ *
+ * Find the cpuid instructions in the executable segments of an ELF file.
+ *
+ * Puts a uprobe on each (at most 4096 per file). `core/scan.c` (fa_scan_cpuid()) looks for the bytes `0f a2` and decodes only from up to 4 KB before each, or from where the previous check ended, to confirm that a linear sweep from the segment start would see an instruction there; a run of 15 or more prefixes counts as one invalid byte, as in objdump. Claude Code's 113 MB of code takes 31 ms in a KVM guest, where decoding all of it took 417 ms. The file is read a megabyte at a time (fa_scan_range()); `tests/scan_check.c` compares the result with a full sweep.
+ *
+ * The sites are listed in `/proc/fakeavx/sites` so `tools/fakeavx-cpuid` can save them and give them back after a reboot. `stat_ns_scan` counts the time.
+ */
+
+/**
+ * \defgroup types Data structures
+ *
+ * Data structures.
+ */
+
+/**
+ * \defgroup consts Constants and parameters
+ *
+ * Constants and parameters.
+ *
+ * \par FW_* reasons (kmod/main.c, shown in /proc/fakeavx/unpatched)
+ * Why an instruction that should have been patched was not (it then traps on every execution).
+ *
+ * | Value | Meaning |
+ * |---|---|
+ * | `FW_HEAP` | its stub window is too close above the heap |
+ * | `FW_STACK` | its stub window is too close to the stack |
+ * | `FW_RANGE` | its stub window is outside the usable address range (e.g. below address 0) |
+ * | `FW_BUSY` | its stub window is taken by another mapping |
+ * | `FW_LIMIT` | the process has too many code cache regions |
+ * | `FW_NOMEM` | out of memory |
+ * | `FW_BORROWED` | a short patch just before it already uses its first bytes |
+ * | `FW_BYTES` | the bytes after it do not match the jump (they changed) |
+ * | `FW_REL` | its stub is out of jump range |
+ * | `FW_POKE` | the code could not be written |
+ * | `FW_EVHOT` | the integer instruction after it, rewritten so it could be patched, was jumped to too often |
+ *
+ * \par Module parameters (/sys/module/fakeavx/parameters/)
+ *
+ *
+ * | Parameter | Meaning |
+ * |---|---|
+ * | `policy = 1` | 1: every process unless it has FAKEAVX=0; 0: only processes with FAKEAVX=1 |
+ * | `patch = 1` | overwrite translated instructions with a jump |
+ * | `divert = 1` | patch the instruction before one that cannot be patched, if it keeps trapping |
+ * | `evict = 1` | rewrite the next instruction when a short patch's window is unusable |
+ * | `retarget = 1` | make region exits to an instruction that keeps trapping jump to its translation |
+ * | `lazy = 1` | give a region's other AVX instructions an entry only when they are entered directly |
+ * | `warm = 1` | translate all of a file's known sites at once, the first time a process traps in it |
+ * | `autocpuid = 1` | find a binary's cpuid instructions by itself |
+ * | `force = 0` | load even if the CPU has AVX (testing only) |
+ * | `cpuid_site, cpuid_clear` | write-only: add cpuid sites, forget them all |
+ * | `stat_*` | read-only counters: slow, fast, regions, regions_borrowing, translated, patched, patched_short, patched_int, short_refused, unpatched, diverted, retargeted, lazy, evicted, evicted_int, evict_traps, evict_undone, warmed, warm_stale, cpuid, scans, unsupported; time: ns_slow, ns_scan, ns_warm, ns_build, ns_map, ns_poke (pokes), ns_sync (syncs, syncs_skipped) |
+ */
+
+/**
+ * \def FA_ST_HI
+ * \ingroup consts
+ *
+ * 16 × 16 bytes: upper halves of ymm0 to ymm15 (0x000).
+ *
+ * Layout of the per-thread state block (4 KB) the translated code reaches through \%gs.
+ */
+
+/**
+ * \def FA_ST_LO
+ * \ingroup consts
+ *
+ * 16 × 16 bytes: xmm save area for the helper (0x100).
+ */
+
+/**
+ * \def FA_ST_XTMP
+ * \ingroup consts
+ *
+ * 6 × 16 bytes: xmm scratch spill slots (0x200).
+ */
+
+/**
+ * \def FA_ST_GTMP
+ * \ingroup consts
+ *
+ * 4 × 8 bytes: gpr scratch spill slots (0x260).
+ */
+
+/**
+ * \def FA_ST_SELF
+ * \ingroup consts
+ *
+ * linear address of this block (0x280).
+ */
+
+/**
+ * \def FA_ST_MAGIC
+ * \ingroup consts
+ *
+ * "FakeAVX1" (0x288).
+ */
+
+/**
+ * \def FA_ST_SAVE
+ * \ingroup consts
+ *
+ * 16 × 16 bytes: guest values of the xmm registers a region borrows (0x300).
+ */
+
+/**
+ * \def FA_ST_SIZE
+ * \ingroup consts
+ *
+ * block size (0x1000).
+ */
+
+/**
+ * \def FA_BLOB_HELPER
+ * \ingroup consts
+ *
+ * C helper; saves all xmm registers to FA_ST_LO (0x00).
+ *
+ * Entry points and constants of the helper blob, as offsets from its start.
+ *
+ * The blob (`helpers/`) is position independent and mapped read+exec at the start of each code cache region. It runs in user mode on the guest's stack.
+ */
+
+/**
+ * \def FA_BLOB_POPCNT
+ * \ingroup consts
+ *
+ * unused since popcnt is translated inline (0x08).
+ */
+
+/**
+ * \def FA_BLOB_CRC32
+ * \ingroup consts
+ *
+ * crc32 (0x10).
+ */
+
+/**
+ * \def FA_BLOB_HELPER_LEAN
+ * \ingroup consts
+ *
+ * integer helpers (pcmpXstrX, pcmpgtq): saves no xmm register (0x18).
+ */
+
+/**
+ * \def FA_BLOB_PERMD_BCAST
+ * \ingroup consts
+ *
+ * vpermd/vpermps: byte 0 of each dword to all 4 bytes (0x20).
+ */
+
+/**
+ * \def FA_BLOB_PERMD_OFFS
+ * \ingroup consts
+ *
+ * vpermd/vpermps: 0x70 + (0, 1, 2, 3) in each dword: index bit 2 lands in bit 7, where pshufb writes zero (0x30).
+ */
+
+/**
+ * \def FA_BLOB_PERMD_SEL
+ * \ingroup consts
+ *
+ * vpermd/vpermps: 0x1c in every byte (0x40).
+ */
+
+/**
+ * \def FA_BLOB_HIBIT
+ * \ingroup consts
+ *
+ * 0x80 in every byte (0x50).
+ */
+
+/**
+ * \def FA_BLOB_LOQ
+ * \ingroup consts
+ *
+ * low qword all ones, high qword zero: vptest, vtestps/pd (0x60).
+ */
+
+/**
+ * \def FA_BLOB_ZERO
+ * \ingroup consts
+ *
+ * zero (0x70).
+ */
+
+/**
+ * \def FA_BLOB_BCASTW
+ * \ingroup consts
+ *
+ * 0, 1 in every word: pshufb broadcasting word 0, for vpbroadcastw (0x80).
+ */
+
+/**
+ * \def FA_BLOB_POPC
+ * \ingroup consts
+ *
+ * popcnt: the masks 0x55.., 0x33.., 0x0f.., 0x01.. (qwords), and 0x4000 for the flags (0x90).
+ */
+
+/**
+ * \def FA_DIVERT_HITS
+ * \ingroup consts
+ *
+ * Traps an unpatched instruction takes before fa_divert() and fa_retarget() are tried (16).
+ */
+
+/**
+ * \def FA_RT_INT
+ * \ingroup consts
+ *
+ * How many plain integer instructions a region exit may land before an AVX instruction and still be retargeted (4, fa_avx_at()).
+ */
+
+/**
+ * \def FA_MAX_WARM
+ * \ingroup consts
+ *
+ * Warm-up sites kept per file (16384).
+ */
+
+/**
+ * \struct fa_env
+ * \ingroup types
+ *
+ * Translation environment for fa_translate().
+ */
+
+/**
+ * \var fa_env::out
+ *
+ * buffer receiving the code
+ */
+
+/**
+ * \var fa_env::cap
+ *
+ * buffer receiving the code
+ */
+
+/**
+ * \var fa_env::out_addr
+ *
+ * guest address it will run at
+ */
+
+/**
+ * \var fa_env::blob_addr
+ *
+ * guest address of the helper blob
+ */
+
+/**
+ * \var fa_env::no_jmp
+ *
+ * fall through instead of jumping back
+ */
+
+/**
+ * \var fa_env::map
+ *
+ * NULL: no borrowed registers.
+ */
+
+/**
+ * \var fa_env::no_sse41
+ *
+ * host has SSSE3 only
+ */
+
+/**
+ * \struct fa_ev_rec
+ * \ingroup types
+ *
+ * The eviction record kept in the code cache, at stub + FA_EV_OFF (352 bytes after the stub).
+ *
+ * Written by fa_make_entry() when it evicts, read by fa_evicted_find() in a fork child and by fa_ev_undo(). 40 bytes:
+ */
+
+/**
+ * \var fa_ev_rec::magic
+ *
+ * `FA_EV_MAGIC`, 0x76456146, "FaEv"
+ */
+
+/**
+ * \var fa_ev_rec::len
+ *
+ * the rewritten instruction's length
+ */
+
+/**
+ * \var fa_ev_rec::nf
+ *
+ * how many of its bytes were rewritten (1, 2)
+ */
+
+/**
+ * \var fa_ev_rec::kind
+ *
+ * `FA_EV_OURS` or `FA_EV_INT`
+ */
+
+/**
+ * \var fa_ev_rec::slen
+ *
+ * the short instruction's length (5 - nf)
+ */
+
+/**
+ * \var fa_ev_rec::ip
+ *
+ * the rewritten instruction's address
+ */
+
+/**
+ * \var fa_ev_rec::entry
+ *
+ * where it is translated
+ */
+
+/**
+ * \var fa_ev_rec::sip
+ *
+ * the short instruction's address
+ */
+
+/**
+ * \var fa_ev_rec::s_orig
+ *
+ * the short instruction's bytes before its jump
+ */
+
+/**
+ * \var fa_ev_rec::n_orig
+ *
+ * the rewritten bytes, before
+ */
+
+/**
+ * \struct fa_mm
+ * \ingroup types
+ *
+ * Per-process state, one per address space.
+ *
+ * \sa fa_mm_get()
+ */
+
+/**
+ * \var fa_mm::mm
+ *
+ * the address space
+ */
+
+/**
+ * \var fa_mm::mn
+ *
+ * frees this when the address space is released
+ */
+
+/**
+ * \var fa_mm::enabled
+ *
+ * the process is handled
+ */
+
+/**
+ * \var fa_mm::cpuid_mode
+ *
+ * 0: per binary, 1: never report AVX, 2: always
+ */
+
+/**
+ * \var fa_mm::lock
+ *
+ * serializes translation, regions and patching
+ */
+
+/**
+ * \var fa_mm::tr
+ *
+ * guest rip → fa_tr
+ */
+
+/**
+ * \var fa_mm::exits
+ *
+ * AVX instruction → list of fa_exit: region exits that lead to it (fa_exits_note())
+ */
+
+/**
+ * \var fa_mm::rt_avx
+ *
+ * scratch from fa_exits_aim() to fa_exits_note(): per exit of the region being built, its AVX instruction or 0
+ */
+
+/**
+ * \var fa_mm::regions
+ *
+ * its code cache regions (fa_region)
+ */
+
+/**
+ * \var fa_mm::pools
+ *
+ * state blocks for its threads
+ */
+
+/**
+ * \var fa_mm::buf
+ *
+ * a 16 KB body buffer (`FA_BODY_MAX`)
+ */
+
+/**
+ * \var fa_mm::rg
+ *
+ * scratch for fa_region_build()
+ */
+
+/**
+ * \var fa_mm::warmed
+ *
+ * the files (fa_file) this process has warmed up already
+ */
+
+/**
+ * \var fa_mm::warm_offs
+ *
+ * during fa_warm_up(): the file offsets being translated, ascending; warm_n of them, the file loaded at warm_base
+ */
+
+/**
+ * \struct fa_region
+ * \ingroup types
+ *
+ * One code cache mapping.
+ */
+
+/**
+ * \var fa_region::start
+ *
+ * where and how big
+ */
+
+/**
+ * \var fa_region::size
+ *
+ * where and how big
+ */
+
+/**
+ * \var fa_region::used
+ *
+ * bump pointer for fa_alloc_in()
+ */
+
+/**
+ * \var fa_region::has_blob
+ *
+ * starts with the helper blob
+ */
+
+/**
+ * \struct fa_regmap
+ * \ingroup types
+ *
+ * Register mapping in force inside a translated region.
+ *
+ * Host xmm registers the region's guest code never mentions are borrowed. Their own guest values sit in `FA_ST_SAVE` meanwhile.
+ *
+ * \sa fa_emit_entry()
+ */
+
+/**
+ * \var fa_regmap::hi
+ *
+ * host xmm holding ymmN[255:128], or -1: in the state block
+ */
+
+/**
+ * \var fa_regmap::nscratch
+ *
+ * free scratch registers
+ */
+
+/**
+ * \var fa_regmap::scratch
+ *
+ * free scratch registers
+ */
+
+/**
+ * \var fa_regmap::reserved
+ *
+ * all borrowed host registers
+ */
+
+/**
+ * \struct fa_rgn
+ * \ingroup types
+ *
+ * Input and output of fa_region_build().
+ *
+ * \sa fa_region_build()
+ */
+
+/**
+ * \var fa_rgn::read
+ *
+ * callback that reads guest bytes
+ */
+
+/**
+ * \var fa_rgn::ctx
+ *
+ * callback that reads guest bytes
+ */
+
+/**
+ * \var fa_rgn::entry_ip
+ *
+ * where the region starts
+ */
+
+/**
+ * \var fa_rgn::out
+ *
+ * body buffer
+ */
+
+/**
+ * \var fa_rgn::cap
+ *
+ * body buffer
+ */
+
+/**
+ * \var fa_rgn::out_addr
+ *
+ * where the body and the blob will be in the process
+ */
+
+/**
+ * \var fa_rgn::blob_addr
+ *
+ * where the body and the blob will be in the process
+ */
+
+/**
+ * \var fa_rgn::max_items
+ *
+ * limits and host mode
+ */
+
+/**
+ * \var fa_rgn::no_map
+ *
+ * limits and host mode
+ */
+
+/**
+ * \var fa_rgn::no_sse41
+ *
+ * limits and host mode
+ */
+
+/**
+ * \var fa_rgn::len
+ *
+ * out: body length, number of items
+ */
+
+/**
+ * \var fa_rgn::n
+ *
+ * out: body length, number of items
+ */
+
+/**
+ * \var fa_rgn::nexit
+ *
+ * out: exits used
+ */
+
+/**
+ * \var fa_rgn::has_map
+ *
+ * out: borrowed registers
+ */
+
+/**
+ * \var fa_rgn::map
+ *
+ * out: borrowed registers
+ */
+
+/**
+ * \var fa_rgn::it
+ *
+ * out: each instruction, its kind (`FA_R_OURS`, `PLAIN`, `JCC`, `JMP`), bytes, and offset in the body
+ */
+
+/**
+ * \var fa_rgn::exits
+ *
+ * out: each exit, a jump out of the body to an address the region does not contain: that address, where the exit starts in the body, and where its jump is (for fa_exits_aim())
+ */
+
+/**
+ * \struct fa_tr
+ * \ingroup types
+ *
+ * One translated guest instruction: the record the \#UD handler looks up by rip.
+ *
+ * \sa fa_die(), fa_mm
+ */
+
+/**
+ * \var fa_tr::stub
+ *
+ * its entry stub, or a body address; 0: known to be unsupported
+ */
+
+/**
+ * \var fa_tr::len
+ *
+ * instruction length
+ */
+
+/**
+ * \var fa_tr::bytes
+ *
+ * what guest memory holds at this address now; kept equal through patching, eviction and undo
+ */
+
+/**
+ * \var fa_tr::dv_tried
+ *
+ * fa_divert() has been tried
+ */
+
+/**
+ * \var fa_tr::rt_done
+ *
+ * fa_retarget() has run for it: region exits built later are aimed at its translation (fa_exits_aim())
+ */
+
+/**
+ * \var fa_tr::evicted
+ *
+ * 0, `FA_EV_OURS` or `FA_EV_INT`
+ */
+
+/**
+ * \var fa_tr::ev_undo
+ *
+ * if evicted: undo it after 16 direct entries (fa_ev_undoable()); cleared once tried
+ */
+
+/**
+ * \var fa_tr::ev_rec
+ *
+ * if evicted: the address of its fa_ev_rec
+ */
+
+/**
+ * \var fa_tr::unp
+ *
+ * its entry in `/proc/fakeavx/unpatched`, if any
+ */
+
+/**
+ * \var fa_tr::hits
+ *
+ * traps since it was reported or evicted; FA_DIVERT_HITS of them start fa_divert() and fa_retarget()
+ */
+
+/**
+ * \var fa_tr::rcu
+ *
+ * freed after a grace period: the fast path reads records under RCU
+ */
+
+/**
+ * \struct fa_exit
+ * \ingroup types
+ *
+ * A region exit that leads to an AVX instruction, kept for fa_retarget().
+ *
+ * \sa fa_mm::exits
+ */
+
+/**
+ * \var fa_exit::at
+ *
+ * the address of its jump in the code cache
+ */
+
+/**
+ * \var fa_exit::t
+ *
+ * where the jump goes: the AVX instruction, or integer code that runs into it
+ */
+
+/**
+ * \var fa_exit::next
+ *
+ * the next exit to the same instruction
+ */
+
+/**
+ * \struct fa_file
+ * \ingroup types
+ *
+ * A file fakeavx knows: its cpuid sites, whether it uses AVX, and its warm-up list.
+ *
+ * \sa fa_note_file(), fa_warm_note()
+ */
+
+/**
+ * \var fa_file::avx
+ *
+ * seen executing VEX-encoded instructions: CPUID reports AVX to it
+ */
+
+/**
+ * \var fa_file::scanned
+ *
+ * its cpuid instructions have been looked for (fa_scan_file())
+ */
+
+/**
+ * \var fa_file::warm
+ *
+ * file offset → instruction translated on a first trap: the warm-up list
+ */
+
+/**
+ * \var fa_file::warm_fid
+ *
+ * the file as it was when the list was recorded
+ */
+
+/**
+ * \struct fa_fid
+ * \ingroup types
+ *
+ * What a file looked like when its warm-up list was recorded: inode number, size and change time.
+ *
+ * \sa fa_fid_of()
+ */
+

@@ -14,12 +14,13 @@
 #                       kernel.org (tests/kernel-compat.sh; downloads ~1 GB)
 #   make vmtest         end-to-end test in QEMU; needs KERNEL=bzImage built
 #                       from the tree the module was built against (KDIR)
+#   make docs           API reference with Doxygen and Graphviz: docs/api/index.html
 #   make clean
 
 KDIR ?= /lib/modules/$(shell uname -r)/build
 SUDO ?= sudo
 
-.PHONY: all module helpers load unload install uninstall guest prof check vmtest clean help
+.PHONY: all module helpers load unload install uninstall guest prof check vmtest docs clean help
 
 all: module
 
@@ -60,6 +61,11 @@ kernel-compat:
 vmtest: module guest
 	tests/qemu/run.sh
 
+docs:
+	FA_DOC_VERSION=$$(git rev-parse --short HEAD 2>/dev/null || cat VERSION) doxygen docs/Doxyfile
+	@# no DTDs in the SVGs: some hosts (claude.ai artifacts) refuse them
+	perl -0pi -e 's/<!DOCTYPE[^>]*>\n?//' docs/api/*.svg
+
 clean:
 	-$(MAKE) -C kmod KDIR=$(KDIR) clean
 	$(MAKE) -C helpers clean
@@ -68,4 +74,4 @@ clean:
 	$(MAKE) -C tools/prof clean
 
 help:
-	@sed -n '3,17p' Makefile | sed 's/^# \{0,1\}//'
+	@sed -n '3,18p' Makefile | sed 's/^# \{0,1\}//'
