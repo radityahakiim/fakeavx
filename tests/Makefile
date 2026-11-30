@@ -40,7 +40,7 @@ evict_test: evict_test.c evict_test.S
 divert_check: divert_check.c $(CORE) ../core/fakeavx.h
 	$(CC) $(CFLAGS) -o $@ divert_check.c $(CORE)
 divert-check: divert_check
-	objdump -d --insn-width=16 -j .text $(BIN) | awk -f divert_truth.awk > divert_truth.txt
+	DEBUGINFOD_URLS= objdump -d --insn-width=16 -j .text $(BIN) | awk -f divert_truth.awk > divert_truth.txt
 	./divert_check $(BIN) divert_truth.txt
 clean:
 	rm -f difftest fuzz regtest scan_check divert_check divert_truth.txt helperbench evict_test

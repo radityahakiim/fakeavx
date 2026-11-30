@@ -6,7 +6,7 @@
  * from function starts. Here its answers are compared with objdump's
  * disassembly of the whole executable section:
  *
- *   objdump -d --insn-width=16 -j .text BINARY | awk -f divert_truth.awk > truth.txt
+ *   DEBUGINFOD_URLS= objdump -d --insn-width=16 -j .text BINARY | awk -f divert_truth.awk > truth.txt
  *   divert_check BINARY truth.txt
  *
  * Each line of truth.txt is a short instruction's address followed by the

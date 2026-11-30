@@ -12,7 +12,8 @@
 # for that instruction set.
 set -e
 [ -f "$1" ] || { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
-LC_ALL=C objdump -d --no-show-raw-insn "$1" | awk -F'\t' '
+# DEBUGINFOD_URLS empty: no lookup of the binary's build ID on a debuginfod server
+LC_ALL=C DEBUGINFOD_URLS= objdump -d --no-show-raw-insn "$1" | awk -F'\t' '
 NF >= 2 {
 	split($2, a, " "); m = a[1]
 	if (m ~ /^(rep|repz|repnz|lock|notrack|bnd|data16|cs)$/) m = a[2]

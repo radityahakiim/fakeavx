@@ -16,9 +16,11 @@
  * program, so the guess has to be checked from several sides:
  *
  *  1. Decoding starts at a function start, which compilers mark by padding
- *     the gap before it with int3 (0xcc) up to a 16-byte boundary, and must
- *     arrive exactly at ip. (Unwind tables would say where functions start,
- *     but Zig and some others emit none for most of their code.)
+ *     the gap before it up to a 16-byte boundary: LLVM with int3 (0xcc), GCC
+ *     (the assembler) with the canonical multi-byte nops (0f 1f ..., see
+ *     nop_len()). Decoding must arrive exactly at ip. (Unwind tables would
+ *     say where functions start, but Zig and some others emit none for most
+ *     of their code.)
  *  2. Decoding from the two function starts before that one must arrive at
  *     the same candidate. A false function start (0xcc inside an operand)
  *     or data among the code would have to fool all three. Checked with
@@ -38,6 +40,66 @@
 static u32 left(u64 base, u32 n, u64 at)
 {
 	return base + n - at < 15 ? base + n - at : 15;
+}
+
+/*
+ * Length of the nop at p, as the assembler pads with (90, 66 90, and 0f 1f
+ * with a zero displacement, after 66 and 2e prefixes), or 0. *long_nop: it
+ * is a 0f 1f one.
+ */
+static int nop_len(const u8 *p, u32 avail, int *long_nop)
+{
+	u32 i = 0, m, k;
+	int cs = 0;
+
+	while (i < avail && p[i] == 0x66)
+		i++;
+	if (i < avail && p[i] == 0x2e) {
+		cs = 1;
+		i++;
+	}
+	if (i < avail && p[i] == 0x90)
+		return !cs && i <= 1 ? i + 1 : 0;
+	if (i + 3 > avail || p[i] != 0x0f || p[i + 1] != 0x1f)
+		return 0;
+	i += 2;
+	switch (p[i++]) {
+	case 0x00: m = 0; break;
+	case 0x40: m = 1; break;
+	case 0x44: m = 2; break;	/* SIB, disp8 */
+	case 0x80: m = 4; break;
+	case 0x84: m = 5; break;	/* SIB, disp32 */
+	default: return 0;
+	}
+	if (i + m > avail || i + m > 15)
+		return 0;
+	for (k = 0; k < m; k++)
+		if (p[i + k])
+			return 0;
+	*long_nop = 1;
+	return i + m;
+}
+
+/*
+ * Is s (16-byte aligned) after padding: int3, or a run of nops ending at s
+ * with a long one among them (a lone 90 is too often the end of something
+ * else, e.g. a displacement of -0x70)?
+ */
+static int padded(const u8 *buf, u64 base, u64 s)
+{
+	u64 p, q;
+
+	if (buf[s - 1 - base] == 0xcc)
+		return buf[s - base] != 0xcc;
+	for (p = s - 1; p >= s - 15 && p > base; p--) {
+		int long_nop = 0, l = 1;
+
+		for (q = p; q < s && l; q += l)
+			l = nop_len(buf + (q - base), s - q, &long_nop);
+		if (q == s && l && long_nop)
+			return 1;
+	}
+	return 0;
 }
 
 /* Decode from s up to stop; returns where it ends up (0 on failure). */
@@ -89,7 +151,7 @@ int fa_find_divert(const u8 *buf, u64 base, u32 n, u64 ip, u64 *x)
 	s = (ip - 1) & ~15ULL;
 	for (k = 0; k < FA_DV_STARTS; k++) {
 		for (; s > base + 16 && ip - s < FA_DV_SYNC_MAX; s -= 16)
-			if (buf[s - 1 - base] == 0xcc && buf[s - base] != 0xcc)
+			if (padded(buf, base, s))
 				break;
 		if (s <= base + 16 || ip - s >= FA_DV_SYNC_MAX)
 			break;

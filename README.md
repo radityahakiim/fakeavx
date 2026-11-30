@@ -128,11 +128,16 @@ the traps stop for every path through it. The line in
 `/proc/fakeavx/unpatched` then ends in `diverted N bytes before it`, or says
 why not. This needs to know for certain where the previous instruction
 starts, which x86 code does not say; fakeavx decodes forward from the three
-nearest function starts (recognised by the int3 padding LLVM puts between
-functions) and uses the answer only if all three agree. Checked against
-objdump over Claude Code, Bun and Node: 23,670 answers, none wrong. In
-Claude Code 2.1.326, 8 of the 10 instructions reported on the T61 qualify;
-the other two follow a `call` or start a block, and still trap.
+nearest function starts (recognised by the padding in front of them: int3
+from LLVM, the assembler's multi-byte nops from GCC) and uses the answer only
+if all three agree. Checked against objdump over Claude Code, Bun and Node:
+23,670 answers, none wrong; with GCC's padding too, 528,634 answers over the
+173 binaries of a whole Linux system (4,823 ELF files) that have such
+instructions, none wrong. In Claude Code 2.1.326, 8 of the 10 instructions
+reported on the T61 qualify; the other two follow a `call` or start a block,
+and still trap. In the GCC-built kernels of `bench/fakeavx-bench.ts`, 152 of
+the 166 short AVX instructions qualify (none did before GCC's padding was
+recognised).
 
 **Warm-up.** Every instruction a first trap translates is remembered with its
 file and offset, and `fakeavx-cpuid save` (run by `fakeavx-save.timer` and at
@@ -379,6 +384,7 @@ and extra arguments are passed to `insmod` (e.g. `./run.sh patch=0`).
 | Legacy SSE4.1 inside regions runs natively; differential test with borrowed registers around it | development machine, QEMU | 1.18 M instances per mode, 0 mismatches |
 | Unpatched instructions reported with program, file+offset and reason (`tests/guest/unpatched_test`) | QEMU | reported, result correct |
 | Per-instruction trap counts in `/proc/fakeavx/unpatched`; diversion at the instruction before (`tests/guest/unpatched_test`, 100,000 calls) | QEMU, both CPU models | diverted after 16 traps, result correct; with `divert=0` 99,999 traps (test fails, as it should) |
+| Diversion in GCC-built code (function starts after nop padding): `unpatched_test`'s GCC-layout case; the bench kernels with the address space around them blocked as in Bun | QEMU, both CPU models | diverted after 16 traps (previous module: 99,998 traps in 100,000 calls); kernels trapping on every call 11 → 4, all results equal to the core2 build |
 | Diversion point vs. objdump (`tests/divert_check.c`): Claude Code 2.1.326, Bun, Node | development machine | 23,670 answers, 0 wrong; with only one function start, 2 wrong (hence three) |
 | Legacy SSE/SSE2/SSE3/SSSE3/MMX carried inside regions: decoder vs. Capstone (393,000 accepted, 309,000 from real code incl. Bun and Claude Code); region test `mixsse` with borrowed registers | development machine | 0 divergences; pass (and fails when the register accounting is removed) |
 | Inline `vpcmpgtq`, `vptest ymm`, `vtestps/pd`, variable shifts, and a table-driven `crc32` routine instead of the C helper | development machine (1.18 M differential instances, mutation-checked), QEMU both CPU models (`fakeavx-prof --check` 198/198) | 0 mismatches |

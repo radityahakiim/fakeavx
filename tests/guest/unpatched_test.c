@@ -14,11 +14,36 @@
  *    "mov", in a function laid out like LLVM's (int3 padding between
  *    functions). After a few traps fakeavx must patch the "mov" instead
  *    (fa_divert()), and the traps must stop.
+ *  - gv_func(): the same, laid out like GCC's (the assembler's nop padding).
  */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdint.h>
 #include <sys/mman.h>
+
+/*
+ * dv_func() again (gv_func()), after function starts with the assembler's nop
+ * padding in front, as in GCC's output. It comes first, so that the
+ * int3-padded ones below are not the function starts found before it.
+ */
+__asm__(
+	".text\n"
+	".p2align 4\n"
+	"gv_f1:\n"
+	"	xor %eax, %eax\n"
+	"	ret\n"
+	".p2align 4\n"
+	"gv_f2:\n"
+	"	mov $1, %eax\n"
+	"	ret\n"
+	".p2align 4\n"
+	"gv_func:\n"
+	"	mov $0x12345678, %eax\n"
+	"	vpaddd %ymm1, %ymm2, %ymm0\n"
+	"	.byte 0x66, 0xd9, 0xd0\n"
+	"	paddd %xmm7, %xmm4\n"
+	"	ret\n"
+	".p2align 4\n");
 
 /* Three function starts with int3 padding in front, as core/divert.c requires. */
 __asm__(
@@ -82,25 +107,28 @@ __attribute__((noinline)) static void loop(int n, int *out)
 		: "+r"(n) : "r"(a), "r"(b), "r"(out) : "xmm0", "xmm1", "xmm2", "xmm4", "xmm7", "memory");
 }
 
-__attribute__((noinline)) static void calls(int n, int *out)
-{
-	int a[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }, b[4] = { 10, 20, 30, 40 };
-
-	__asm__ volatile(
-		"vmovdqu (%1), %%ymm1\n\t"
-		"vmovdqu (%1), %%ymm2\n\t"
-		"movdqu (%2), %%xmm4\n\t"
-		"movdqu (%2), %%xmm7\n\t"
-		"1:\n\t"
-		"call dv_func\n\t"
-		"dec %0\n\t"
-		"jnz 1b\n\t"
-		"vmovdqu %%ymm0, (%3)\n\t"
-		"movdqu %%xmm4, 32(%3)\n\t"
-		"vzeroupper"
-		: "+r"(n) : "r"(a), "r"(b), "r"(out)
-		: "rax", "xmm0", "xmm1", "xmm2", "xmm4", "xmm7", "memory");
+#define CALLS(name, fn)								\
+__attribute__((noinline)) static void name(int n, int *out)			\
+{										\
+	int a[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }, b[4] = { 10, 20, 30, 40 };	\
+										\
+	__asm__ volatile(							\
+		"vmovdqu (%1), %%ymm1\n\t"					\
+		"vmovdqu (%1), %%ymm2\n\t"					\
+		"movdqu (%2), %%xmm4\n\t"					\
+		"movdqu (%2), %%xmm7\n\t"					\
+		"1:\n\t"							\
+		"call " fn "\n\t"						\
+		"dec %0\n\t"							\
+		"jnz 1b\n\t"							\
+		"vmovdqu %%ymm0, (%3)\n\t"					\
+		"movdqu %%xmm4, 32(%3)\n\t"					\
+		"vzeroupper"							\
+		: "+r"(n) : "r"(a), "r"(b), "r"(out)				\
+		: "rax", "xmm0", "xmm1", "xmm2", "xmm4", "xmm7", "memory");	\
 }
+CALLS(calls, "dv_func")
+CALLS(gcalls, "gv_func")
 
 static int check(const int *out, int n)
 {
@@ -139,6 +167,16 @@ int main(void)
 	fast = stat("stat_fast") - fast;
 	dv = stat("stat_diverted") - dv;
 	printf("fall-through: %s, %lu traps in 100000 calls, %lu diverted\n",
+	       check(out, 100000) ? "correct" : "WRONG", fast, dv);
+	ok &= dv == 1 && fast < 100;
+
+	fast = stat("stat_fast");
+	dv = stat("stat_diverted");
+	gcalls(100000, out);
+	ok &= check(out, 100000);
+	fast = stat("stat_fast") - fast;
+	dv = stat("stat_diverted") - dv;
+	printf("fall-through, GCC layout: %s, %lu traps in 100000 calls, %lu diverted\n",
 	       check(out, 100000) ? "correct" : "WRONG", fast, dv);
 	ok &= dv == 1 && fast < 100;
 

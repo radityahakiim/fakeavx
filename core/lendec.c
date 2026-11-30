@@ -53,6 +53,19 @@ int fa_insn_len(const u8 *p, u32 avail)
 		if (map == 3 || (map == 1 && ((b >= 0x70 && b <= 0x73) || b == 0xc2 ||
 					      (b >= 0xc4 && b <= 0xc6))))
 			imm = 1;
+	} else if (b == 0x8f && n < avail && (p[n] & 0x1f) >= 8) {
+		/*
+		 * AMD XOP (OpenSSL has some): like a 3-byte VEX prefix, maps
+		 * 8 (imm8), 9 and 10 (imm32). pop r/m has reg = 0 in the byte
+		 * that holds the map here, so map < 8.
+		 */
+		int map = p[n] & 0x1f;
+
+		if (n + 3 > avail)
+			return 0;
+		n += 3;
+		modrm = 1;
+		imm = map == 8 ? 1 : map == 10 ? 4 : 0;
 	} else if (b == 0x0f) {
 		if (n >= avail)
 			return 0;

@@ -539,6 +539,27 @@ and memory must match the file before anything is written. It runs only for
 reported instructions that keep trapping (16 times), and each trap of those
 is counted, so `/proc/fakeavx/unpatched` shows which ones cost anything.
 
+GCC's code has no int3 between functions: the assembler fills the gap with its
+canonical nops (`90`, `66 90`, `0f 1f 00` ... `66 66 2e 0f 1f 84 00 00 00 00
+00`). Found with `bench/fakeavx-bench.ts` under Bun on the T61: Bun's
+reservations take the stub windows around the kernels' library, and none of
+its 166 short AVX instructions could be diverted ("no function start"), so
+each `vzeroupper` at a function's end trapped on every call. A 16-byte
+boundary now also counts as a function start when a run of those nops ends
+exactly there and includes a `0f 1f` one: a lone `90` is too often the last
+byte of a displacement (-0x70). Checked against objdump the same way: 528,634
+answers over every binary of an Arch system that has short AVX instructions
+(173 of 4,823 ELF files in /usr/bin and /usr/lib, plus Claude Code), none
+wrong. The first run of that check found 4 wrong answers in libcrypto, all
+from AMD XOP instructions (`8f e8 ...`, OpenSSL's SHA code), which the length
+decoder took for `pop`; it now knows XOP's three maps, and the cpuid scan of
+libcrypto still matches objdump. Those diverted kernels stop trapping after 16
+calls (a test harness with the address space around the library blocked as in
+Bun: 11 kernels trapping on every call before, 4 after). What remains are AVX
+instructions nothing falls into: a `vzeroupper; ret` reached only by a jump
+from a region that ran out of room before reaching it, or an instruction right
+after a `call`.
+
 **Policy.** Every process is handled by default (`policy=1`); `FAKEAVX=0` in
 the environment opts a program out.
 
