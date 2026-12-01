@@ -114,6 +114,17 @@ installs the base the same way `arch_prctl(ARCH_SET_GS)` does
 
 - New thread (`CLONE_VM`): a fork hook (tracepoint or kprobe) allocates a fresh
   block and copies the parent's contents; plain `fork()` gets a COW copy for free.
+- Threads that exist when the process first meets fakeavx (its first trap, or
+  a `cpuid` uprobe) get a block at that moment (`fa_setup_threads()`), and so
+  does a thread created by one that has none yet. A thread that never traps
+  can still reach code another thread has patched, and the stubs use `%gs`:
+  without a block it faulted at `%gs:0x30` (found by
+  `bench/fakeavx-stress.ts`, whose worker threads start before the first
+  trap in a VM where POPCNT does not trap; `tests/guest/prethread_test`).
+  Without FSGSBASE, which no CPU fakeavx is for has, the kernel loads a
+  thread's GS base from `thread.gsbase` when it switches the thread in and
+  never reads it back, so setting the field is enough for a thread that is not
+  running; one that is running gets the MSR written by an IPI.
 - A process that sets its own GS base (64-bit Wine, a few runtimes) is detected
   and refused in v1.
 

@@ -93,8 +93,9 @@ MODULE_PARM_DESC(force, "load even if the CPU already supports AVX (for testing 
 static unsigned long stat_fast, stat_slow, stat_translated, stat_patched, stat_patched_short,
 	stat_patched_int, stat_regions, stat_regions_borrowing, stat_unsupported,
 	stat_short_refused, stat_unpatched, stat_diverted, stat_evicted, stat_evicted_int,
-	stat_evict_traps, stat_evict_undone, stat_lazy, stat_retargeted;
+	stat_evict_traps, stat_evict_undone, stat_lazy, stat_retargeted, stat_prethreads;
 module_param(stat_fast, ulong, 0444);
+module_param(stat_prethreads, ulong, 0444);
 module_param(stat_retargeted, ulong, 0444);
 module_param(stat_lazy, ulong, 0444);
 module_param(stat_slow, ulong, 0444);
@@ -342,6 +343,7 @@ static int fa_env_opt_in(struct mm_struct *mm)
 }
 
 static int fa_pool_grow(struct fa_mm *fm);
+static void fa_setup_threads(struct fa_mm *fm);
 static void fa_refill_work(struct work_struct *w);
 
 static struct fa_mm *fa_mm_get(struct mm_struct *mm)
@@ -397,6 +399,10 @@ static struct fa_mm *fa_mm_get(struct mm_struct *mm)
 	spin_lock(&fa_mms_lock);
 	hash_add_rcu(fa_mms, &fm->node, (unsigned long)mm);
 	spin_unlock(&fa_mms_lock);
+	mutex_unlock(&fa_create_lock);
+	/* after hash_add: a thread created from now on finds it in fa_new_task() */
+	fa_setup_threads(fm);
+	return fm;
 out:
 	mutex_unlock(&fa_create_lock);
 	return fm;
@@ -509,8 +515,15 @@ static bool fa_thread_setup(struct fa_mm *fm)
 	if (fm->nfree < FA_POOL_LOW)
 		fa_pool_grow(fm);
 	if (gs) {
-		if (fa_pool_owns(fm, gs, 0, false))
+		if (fa_pool_owns(fm, gs, 0, false)) {
+			/*
+			 * fa_setup_threads() may have set thread.gsbase while this
+			 * thread was running, with its IPI still on the way
+			 */
+			if (!boot_cpu_has(X86_FEATURE_FSGSBASE))
+				fa_gs_write(gs);
 			return true;
+		}
 		/* inherited over fork(): the block is a private copy */
 		if (!copy_from_user(hdr, (void __user *)(gs + FA_ST_SELF), sizeof(hdr)) &&
 		    hdr[0] == gs && hdr[1] == FA_MAGIC)
@@ -542,7 +555,11 @@ static int fa_new_task(struct kprobe *kp, struct pt_regs *regs)
 		return 0;
 	rcu_read_lock();
 	fm = fa_mm_find(p->mm);
-	if (fm && fm->enabled && fa_gs_read()) {
+	/*
+	 * Also when the creator has no block (it never trapped): the new
+	 * thread may still reach code another thread has patched.
+	 */
+	if (fm && fm->enabled && (fa_gs_read() || !current->thread.gsindex)) {
 		unsigned long blk = fa_pool_take(fm, p->pid);
 
 		if (!blk)
@@ -554,6 +571,76 @@ static int fa_new_task(struct kprobe *kp, struct pt_regs *regs)
 	}
 	rcu_read_unlock();
 	return 0;
+}
+
+/* IPI: a running thread whose thread.gsbase was just set loads it */
+static void fa_gs_reload(void *mm)
+{
+	unsigned long v;
+
+	if (current->mm != mm || (current->flags & PF_KTHREAD) || current->thread.gsindex ||
+	    !current->thread.gsbase)
+		return;
+	fa_rdmsrq(MSR_KERNEL_GS_BASE, v);
+	if (!v)
+		fa_wrmsrq(MSR_KERNEL_GS_BASE, current->thread.gsbase);
+}
+
+static bool fa_needs_block(struct task_struct *t)
+{
+	return t != current && t->mm == current->mm && !(t->flags & (PF_EXITING | PF_KTHREAD)) &&
+	       !READ_ONCE(t->thread.gsbase) && !t->thread.gsindex;
+}
+
+/*
+ * Give a state block to every thread of the process that has none, when
+ * the process gets its fa_mm. A thread created before that never gets one
+ * from fa_new_task(), and gets one in fa_slow() only if it traps itself;
+ * but it can reach code another thread has patched, and the stubs there use
+ * %gs (found by bench/fakeavx-stress.ts; tests/guest/prethread_test).
+ *
+ * Without FSGSBASE (no CPU fakeavx is for has it) the kernel loads a
+ * thread's GS base from thread.gsbase when it switches the thread in and
+ * never reads it back, so setting the field is enough for a thread that is
+ * not running; one that is gets the MSR written by fa_gs_reload(). With
+ * FSGSBASE a context switch saves the live base over the field: nothing is
+ * done there, as before.
+ */
+static void fa_setup_threads(struct fa_mm *fm)
+{
+	struct task_struct *t;
+	int need = 0, given = 0;
+
+	if (!fm->enabled || current->mm != fm->mm || get_nr_threads(current) < 2 ||
+	    boot_cpu_has(X86_FEATURE_FSGSBASE))
+		return;
+	rcu_read_lock();
+	for_each_thread(current, t)
+		need += fa_needs_block(t);
+	rcu_read_unlock();
+	if (!need)
+		return;
+	while (READ_ONCE(fm->nfree) < need + FA_POOL_LOW && !fa_pool_grow(fm))
+		;
+	rcu_read_lock();
+	for_each_thread(current, t) {
+		unsigned long blk;
+
+		if (!fa_needs_block(t))
+			continue;
+		blk = fa_pool_take(fm, t->pid);
+		if (!blk)
+			break;
+		/* from 0 only: the thread may be taking one itself in fa_thread_setup() */
+		if (cmpxchg(&t->thread.gsbase, 0UL, blk))
+			fa_pool_owns(fm, blk, t->pid, true);	/* back to the pool */
+		else
+			given++;
+	}
+	rcu_read_unlock();
+	if (given)
+		on_each_cpu(fa_gs_reload, fm->mm, 1);
+	stat_prethreads += given;
 }
 
 static int fa_task_exit(struct kprobe *kp, struct pt_regs *regs)
