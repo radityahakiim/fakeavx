@@ -400,6 +400,14 @@ static struct fa_mm *fa_mm_get(struct mm_struct *mm)
 	hash_add_rcu(fa_mms, &fm->node, (unsigned long)mm);
 	spin_unlock(&fa_mms_lock);
 	mutex_unlock(&fa_create_lock);
+	/*
+	 * Blocks for threads created from now on, which fa_new_task() hands out
+	 * in atomic context and cannot allocate: without them, a thread created
+	 * before the process's first trap (the fa_mm may come from a cpuid
+	 * uprobe) got none.
+	 */
+	if (fm->enabled && current->mm == mm)
+		fa_pool_grow(fm);
 	/* after hash_add: a thread created from now on finds it in fa_new_task() */
 	fa_setup_threads(fm);
 	return fm;
