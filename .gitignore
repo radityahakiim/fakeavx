@@ -43,6 +43,8 @@ __pycache__/
 /reports/
 /tests/guest/jit_test
 /tests/guest/prethread_test
+/tests/guest/unmap_test
+/tests/guest/*.so
 
 # make docs
 /docs/api/

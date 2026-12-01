@@ -636,7 +636,7 @@ function buildKernels() {
 
 const STATS = ["slow", "fast", "translated", "regions", "patched", "patched_short", "lazy", "diverted", "retargeted",
   "evicted", "evict_undone", "evict_traps", "unpatched", "short_refused", "unsupported", "syncs", "syncs_skipped",
-  "pokes", "warmed", "warm_stale", "scans", "cpuid"];
+  "pokes", "warmed", "warm_stale", "scans", "cpuid", "prethreads", "unmapped", "reclaimed"];
 function stats(): Record<string, number> {
   const r: Record<string, number> = {};
   for (const s of STATS) try { r[s] = Number(fs.readFileSync(`${MOD}/stat_${s}`, "utf8")); } catch {}

@@ -383,7 +383,28 @@ code that is not read-only and file-backed (JIT output, writable memory) is
 translated one instruction at a time, never as a region: a JIT rewrites code
 in place, typically patching a constant or jump a few instructions after an
 unchanged first one, and a region kept running its old copy of them (found
-by test; `tests/guest/jit_test`). State blocks come from a per-mm pool so that a
+by test; `tests/guest/jit_test`).
+
+When code is unmapped (munmap, dlclose, a mapping replaced), an mmu notifier
+(`MMU_NOTIFY_UNMAP` only) takes everything translated from that range out of
+the tables: records, replaced records, region exits. It runs with `mmap_lock`
+held for writing, so it cannot take the per-mm mutex (taken before
+`mmap_lock` elsewhere); the records wait on lock-free lists, and the next
+trap frees them and gives their code cache space back (`fa_reclaim()`),
+filled with `int3`. Each region body is an object its records and the exits
+inside it refer to; it goes back when the last of them does. The cache
+allocator takes freed space before growing a region. Before this, the space
+was never given back (a long run under Bun on the T61 grew ~37 KB per load
+and unload of a 20-kernel library), and the stale records were only caught
+if their first bytes differed: an instruction that traps every time, loaded
+again at the same address in a library whose first instruction there is the
+same, ran the old library's region (`tests/guest/unmap_test` with
+`patch=0`). A record replaced while its code is still mapped is kept until
+then, since a guest jump may still lead to its stub; JIT code is never
+patched, and its replaced records go at once with their space still taken,
+as before (a thread may still be in it).
+
+State blocks come from a per-mm pool so that a
 kprobe on `wake_up_new_task` can hand a new thread its own block from atomic
 context; a kprobe on `do_exit` returns it.
 

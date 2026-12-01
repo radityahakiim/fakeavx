@@ -40,6 +40,7 @@
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/file.h>
+#include <linux/llist.h>
 #include <asm/trapnr.h>
 #include <asm/cpufeature.h>
 #include <asm/processor-flags.h>
@@ -93,8 +94,11 @@ MODULE_PARM_DESC(force, "load even if the CPU already supports AVX (for testing 
 static unsigned long stat_fast, stat_slow, stat_translated, stat_patched, stat_patched_short,
 	stat_patched_int, stat_regions, stat_regions_borrowing, stat_unsupported,
 	stat_short_refused, stat_unpatched, stat_diverted, stat_evicted, stat_evicted_int,
-	stat_evict_traps, stat_evict_undone, stat_lazy, stat_retargeted, stat_prethreads;
+	stat_evict_traps, stat_evict_undone, stat_lazy, stat_retargeted, stat_prethreads,
+	stat_unmapped, stat_reclaimed;
 module_param(stat_fast, ulong, 0444);
+module_param(stat_unmapped, ulong, 0444);
+module_param(stat_reclaimed, ulong, 0444);
 module_param(stat_prethreads, ulong, 0444);
 module_param(stat_retargeted, ulong, 0444);
 module_param(stat_lazy, ulong, 0444);
@@ -141,6 +145,9 @@ module_param(evict, bool, 0644);
 MODULE_PARM_DESC(evict, "patch short instructions by rewriting the first byte(s) of the next one "
 		 "when their own jump window is unusable (default on)");
 
+struct fa_body;
+struct fa_region;
+
 /* One translated guest instruction. stub == 0: known to be unsupported. */
 struct fa_tr {
 	u64 stub;
@@ -156,6 +163,13 @@ struct fa_tr {
 	u32 unp;		/* its entry in /proc/fakeavx/unpatched, if any */
 	atomic_long_t hits;	/* traps since then */
 	struct rcu_head rcu;
+	/* what it holds in the code cache, given back when its code is unmapped */
+	struct fa_body *body;	/* the region code its stub enters (a reference) */
+	struct fa_region *own_r; /* its own entry stub (and eviction record), if any */
+	unsigned long own;
+	u32 own_len;
+	struct fa_tr *rnext;	/* in fm->retired: an older record for the same address */
+	struct llist_node dead;	/* unmapped: fa_reclaim() frees it */
 };
 
 /* Unpatched instructions that trap this often get fa_divert() tried. */
@@ -165,7 +179,36 @@ struct fa_region {
 	struct list_head list;
 	unsigned long start, size, used;
 	bool has_blob;
+	struct list_head free;		/* struct fa_ext, in address order, below used */
+	unsigned long free_bytes;
 };
+
+/* Space given back inside a cache region (fa_cache_free()). */
+struct fa_ext {
+	struct list_head list;
+	unsigned long start, end;
+};
+
+/*
+ * One region's translated code (fa_translate_region()). The records whose
+ * stubs enter it and the region exits inside it hold references. When the
+ * last one goes because its code was unmapped, the space goes back to the
+ * code cache. When it goes otherwise (a record replaced while the code is
+ * still mapped) a guest jump may still lead into it: it waits in
+ * fm->orphans until then (JIT code: its space stays taken, as it always did).
+ */
+struct fa_body {
+	struct fa_region *r;
+	unsigned long start, len;
+	unsigned long gip;		/* where the region is entered: its key in fm->orphans */
+	int refs;
+	bool single;			/* one instruction of JIT or writable code */
+	struct fa_body *next;		/* fm->orphans */
+	struct llist_node dead;
+};
+
+/* What happens to cache space when its last reference goes. */
+enum { FA_KEEP, FA_RECLAIM, FA_TEARDOWN };
 
 struct fa_pool {
 	struct list_head list;
@@ -183,6 +226,10 @@ struct fa_mm {
 	u8 cpuid_mode;			/* 0: per binary, 1: never report AVX, 2: always */
 	struct mutex lock;		/* translation, regions, patching */
 	struct xarray tr;		/* guest rip -> struct fa_tr */
+	struct xarray retired;		/* guest rip -> replaced struct fa_tr, until unmapped */
+	struct xarray orphans;		/* guest rip -> struct fa_body nothing refers to */
+	struct llist_head dead_tr, dead_ex, dead_body;	/* unmapped: see fa_reclaim() */
+	struct fa_body *cur_body;	/* during fa_translate_region() */
 	struct xarray exits;		/* AVX instruction -> struct fa_exit: region exits to it */
 	unsigned long rt_avx[FA_RG_EXITS];	/* fa_exits_aim() -> fa_exits_note() */
 	struct list_head regions;
@@ -248,15 +295,56 @@ struct fa_exit {
 	struct fa_exit *next;
 	unsigned long at;	/* its jmp rel32, in the code cache */
 	unsigned long t;	/* where it jumps: the AVX instruction, or integer code that falls into it */
+	struct fa_body *body;	/* the region code it is in (a reference) */
+	struct llist_node dead;
 };
 
-static void fa_exits_free(struct fa_exit *e)
+static void fa_body_put(struct fa_mm *fm, struct fa_body *b, int mode);
+static void fa_tr_put(struct fa_mm *fm, struct fa_tr *tr, int mode);
+
+/*
+ * Put item at the head of the chain at xa[idx], under the xarray's lock:
+ * fa_mn_invalidate() may erase the chain at any time (xa_erase() takes the
+ * same lock), and the item must then not end up linked to a chain that is
+ * on its way to being freed. 0 or an error.
+ */
+#define fa_chain_push(xa, idx, item, link) ({				\
+	int __err;							\
+	xa_lock(xa);							\
+	(item)->link = xa_load(xa, idx);				\
+	__err = xa_err(__xa_store(xa, idx, item, GFP_ATOMIC));		\
+	xa_unlock(xa);							\
+	__err;								\
+})
+
+static void fa_exits_free(struct fa_mm *fm, struct fa_exit *e, int mode)
 {
 	struct fa_exit *nx;
 
 	for (; e; e = nx) {
 		nx = e->next;
+		fa_body_put(fm, e->body, mode);
 		kfree(e);
+	}
+}
+
+static void fa_trs_free(struct fa_mm *fm, struct fa_tr *t, int mode)
+{
+	struct fa_tr *nx;
+
+	for (; t; t = nx) {
+		nx = t->rnext;
+		fa_tr_put(fm, t, mode);
+	}
+}
+
+static void fa_bodies_free(struct fa_body *b)
+{
+	struct fa_body *nx;
+
+	for (; b; b = nx) {
+		nx = b->next;
+		kfree(b);
 	}
 }
 
@@ -268,18 +356,50 @@ static void fa_mm_free(struct fa_mm *fm)
 	struct fa_exit *ex;
 	unsigned long idx;
 
+	struct fa_body *b;
+	struct fa_ext *x, *xn;
+	struct llist_node *n;
+
 	cancel_work_sync(&fm->refill_work);
 	mmu_notifier_unregister(&fm->mn, fm->mm);
 	synchronize_rcu();
+	/* the process is gone: only kernel memory to free (FA_TEARDOWN) */
+	xa_for_each(&fm->orphans, idx, b)
+		fa_bodies_free(b);
+	xa_destroy(&fm->orphans);
+	n = llist_del_all(&fm->dead_body);
+	while (n) {
+		b = llist_entry(n, struct fa_body, dead);
+		n = n->next;
+		fa_bodies_free(b);
+	}
 	xa_for_each(&fm->tr, idx, tr)
-		kfree(tr);
+		fa_tr_put(fm, tr, FA_TEARDOWN);
 	xa_destroy(&fm->tr);
+	xa_for_each(&fm->retired, idx, tr)
+		fa_trs_free(fm, tr, FA_TEARDOWN);
+	xa_destroy(&fm->retired);
+	n = llist_del_all(&fm->dead_tr);
+	while (n) {
+		tr = llist_entry(n, struct fa_tr, dead);
+		n = n->next;
+		fa_trs_free(fm, tr, FA_TEARDOWN);
+	}
 	xa_for_each(&fm->exits, idx, ex)
-		fa_exits_free(ex);
+		fa_exits_free(fm, ex, FA_TEARDOWN);
 	xa_destroy(&fm->exits);
+	n = llist_del_all(&fm->dead_ex);
+	while (n) {
+		ex = llist_entry(n, struct fa_exit, dead);
+		n = n->next;
+		fa_exits_free(fm, ex, FA_TEARDOWN);
+	}
 	xa_destroy(&fm->warmed);
-	list_for_each_entry_safe(r, rn, &fm->regions, list)
+	list_for_each_entry_safe(r, rn, &fm->regions, list) {
+		list_for_each_entry_safe(x, xn, &r->free, list)
+			kfree(x);
 		kfree(r);
+	}
 	list_for_each_entry_safe(p, pn, &fm->pools, list)
 		kfree(p);
 	kvfree(fm->buf);
@@ -304,8 +424,53 @@ static void fa_mn_release(struct mmu_notifier *mn, struct mm_struct *mm)
 	queue_work(fa_wq, &fm->free_work);
 }
 
+/*
+ * Code is being unmapped (munmap, dlclose, a mapping replaced): forget what
+ * was translated from it, so that nothing reaches those translations again,
+ * not even the fast path when other code is mapped there later with the
+ * same bytes at the same address. Called with mmap_lock held for writing,
+ * so fm->lock (taken before mmap_lock elsewhere) is out of reach: the
+ * records only leave the tables here, and fa_reclaim() frees them and their
+ * code cache space at the next trap.
+ */
+static int fa_mn_invalidate(struct mmu_notifier *mn, const struct mmu_notifier_range *range)
+{
+	struct fa_mm *fm = container_of(mn, struct fa_mm, mn);
+	unsigned long idx, last = range->end - 1;
+	struct fa_tr *tr;
+	struct fa_exit *ex;
+	struct fa_body *b;
+
+	if (range->event != MMU_NOTIFY_UNMAP || test_bit(0, &fm->dead))
+		return 0;
+	xa_for_each_range(&fm->tr, idx, tr, range->start, last) {
+		tr = xa_erase(&fm->tr, idx);
+		if (tr) {
+			llist_add(&tr->dead, &fm->dead_tr);
+			stat_unmapped++;
+		}
+	}
+	xa_for_each_range(&fm->retired, idx, tr, range->start, last) {
+		tr = xa_erase(&fm->retired, idx);
+		if (tr)
+			llist_add(&tr->dead, &fm->dead_tr);
+	}
+	xa_for_each_range(&fm->exits, idx, ex, range->start, last) {
+		ex = xa_erase(&fm->exits, idx);
+		if (ex)
+			llist_add(&ex->dead, &fm->dead_ex);
+	}
+	xa_for_each_range(&fm->orphans, idx, b, range->start, last) {
+		b = xa_erase(&fm->orphans, idx);
+		if (b)
+			llist_add(&b->dead, &fm->dead_body);
+	}
+	return 0;
+}
+
 static const struct mmu_notifier_ops fa_mn_ops = {
 	.release = fa_mn_release,
+	.invalidate_range_start = fa_mn_invalidate,
 };
 
 /*
@@ -378,6 +543,8 @@ static struct fa_mm *fa_mm_get(struct mm_struct *mm)
 	fm->mm = mm;
 	mutex_init(&fm->lock);
 	xa_init(&fm->tr);
+	xa_init(&fm->retired);
+	xa_init(&fm->orphans);
 	xa_init(&fm->exits);
 	xa_init(&fm->warmed);
 	INIT_LIST_HEAD(&fm->regions);
@@ -782,6 +949,7 @@ static struct fa_region *fa_region_map_why(struct fa_mm *fm, unsigned long addr,
 	r->start = addr;
 	r->size = size;
 	r->has_blob = blob;
+	INIT_LIST_HEAD(&r->free);
 	if (why)
 		*why = FW_OK;
 	r->used = blob ? ALIGN(sizeof(fa_blob), 64) : 0;
@@ -796,15 +964,218 @@ static struct fa_region *fa_region_map(struct fa_mm *fm, unsigned long addr,
 	return fa_region_map_why(fm, addr, size, blob, NULL);
 }
 
-/* First free stub address in r that lies in [lo, hi), or 0. */
+/*
+ * First address for size bytes in r that lies in [lo, hi), or 0: space given
+ * back first (fa_cache_free()), then above r->used. fa_take() takes it.
+ */
 static unsigned long fa_alloc_in(struct fa_region *r, unsigned long lo, unsigned long hi,
 				 unsigned long size)
 {
-	unsigned long a = ALIGN(max(r->start + r->used, lo), 16);
+	struct fa_ext *e;
+	unsigned long a;
 
+	size = ALIGN(size, 16);		/* what fa_take() takes */
+	list_for_each_entry(e, &r->free, list) {
+		a = ALIGN(max(e->start, lo), 16);
+		if (a < hi && a + size <= e->end)
+			return a;
+	}
+	a = ALIGN(max(r->start + r->used, lo), 16);
 	if (a >= hi || a + size > r->start + r->size)
 		return 0;
 	return a;
+}
+
+/* [s, e) of r is free again: keep the list sorted and merged, and lower used at the top. */
+static void fa_ext_add(struct fa_region *r, unsigned long s, unsigned long e)
+{
+	struct fa_ext *x, *prev = NULL, *n;
+
+	if (s >= e)
+		return;
+	if (e == r->start + r->used) {
+		r->used = s - r->start;
+		x = list_empty(&r->free) ? NULL : list_last_entry(&r->free, struct fa_ext, list);
+		if (x && x->end == s) {
+			r->used = x->start - r->start;
+			r->free_bytes -= x->end - x->start;
+			list_del(&x->list);
+			kfree(x);
+		}
+		return;
+	}
+	list_for_each_entry(x, &r->free, list) {
+		if (x->start > s)
+			break;
+		prev = x;
+	}
+	r->free_bytes += e - s;
+	if (prev && prev->end == s) {
+		prev->end = e;
+		n = list_next_entry(prev, list);
+		if (!list_entry_is_head(n, &r->free, list) && n->start == e) {
+			prev->end = n->end;
+			list_del(&n->list);
+			kfree(n);
+		}
+		return;
+	}
+	if (!list_entry_is_head(x, &r->free, list) && x->start == e) {
+		x->start = s;
+		return;
+	}
+	n = kmalloc(sizeof(*n), GFP_KERNEL);
+	if (!n) {
+		r->free_bytes -= e - s;	/* lost until the process exits, as before */
+		return;
+	}
+	n->start = s;
+	n->end = e;
+	list_add_tail(&n->list, &x->list);	/* before x, or at the end */
+}
+
+/* Take [a, a + len) that fa_alloc_in() returned. */
+static void fa_take(struct fa_region *r, unsigned long a, unsigned long len)
+{
+	unsigned long end = a + ALIGN(len, 16), top = r->start + r->used;
+	struct fa_ext *e, *n;
+
+	list_for_each_entry(e, &r->free, list) {
+		if (a < e->start || end > e->end)
+			continue;
+		r->free_bytes -= end - a;
+		if (a == e->start && end == e->end) {
+			list_del(&e->list);
+			kfree(e);
+		} else if (a == e->start) {
+			e->start = end;
+		} else if (end == e->end) {
+			e->end = a;
+		} else {
+			n = kmalloc(sizeof(*n), GFP_KERNEL);
+			if (n) {
+				n->start = end;
+				n->end = e->end;
+				list_add(&n->list, &e->list);
+			} else {
+				r->free_bytes -= e->end - end;	/* lost */
+			}
+			e->end = a;
+		}
+		return;
+	}
+	if (end <= top)
+		return;		/* not ours to take: cannot happen */
+	if (a > top)
+		fa_ext_add(r, top, a);	/* the gap below it, never written */
+	r->used = end - r->start;
+}
+
+/* Give [a, a + len) of r back, filled with int3: a stale jump there faults. */
+static void fa_cache_free(struct fa_region *r, unsigned long a, unsigned long len)
+{
+	static const u8 int3[1024] = { [0 ... 1023] = 0xcc };
+	unsigned long p;
+
+	len = ALIGN(len, 16);
+	for (p = a; p < a + len; p += sizeof(int3))
+		access_process_vm(current, p, (void *)int3,
+				  min_t(unsigned long, sizeof(int3), a + len - p),
+				  FOLL_WRITE | FOLL_FORCE);
+	fa_ext_add(r, a, a + len);
+	stat_reclaimed += len;
+}
+
+/* Records keyed inside freed code cache space (fa_retarget() makes them). */
+static void fa_tr_erase_in(struct fa_mm *fm, unsigned long a, unsigned long len)
+{
+	struct fa_tr *tr;
+	unsigned long idx;
+
+	xa_for_each_range(&fm->tr, idx, tr, a, a + len - 1) {
+		tr = xa_erase(&fm->tr, idx);
+		if (tr)
+			fa_tr_put(fm, tr, FA_RECLAIM);
+	}
+}
+
+static void fa_body_put(struct fa_mm *fm, struct fa_body *b, int mode)
+{
+	if (!b || --b->refs != 0)
+		return;		/* != 0: not again while it is being freed (refs < 0) */
+	if (mode == FA_RECLAIM) {
+		b->refs = -1;
+		fa_tr_erase_in(fm, b->start, b->len);
+		fa_cache_free(b->r, b->start, b->len);
+		kfree(b);
+	} else if (mode == FA_TEARDOWN || b->single) {
+		kfree(b);	/* JIT code: a thread may still be in it; its space stays taken */
+	} else if (fa_chain_push(&fm->orphans, b->gip, b, next)) {
+		kfree(b);	/* its space stays taken */
+	}
+}
+
+static void fa_tr_put(struct fa_mm *fm, struct fa_tr *tr, int mode)
+{
+	if (mode == FA_RECLAIM && tr->own_len) {
+		fa_tr_erase_in(fm, tr->own, tr->own_len);
+		fa_cache_free(tr->own_r, tr->own, tr->own_len);
+	}
+	fa_body_put(fm, tr->body, mode);
+	if (mode == FA_TEARDOWN)
+		kfree(tr);
+	else
+		kfree_rcu(tr, rcu);
+}
+
+/*
+ * A record replaced, or dropped, while its code is still mapped: a guest
+ * jump may still lead to its stub, so it is kept (fm->retired) until the
+ * code is unmapped. JIT code is never patched: its records go at once and
+ * their space stays taken, as it always did.
+ */
+static void fa_tr_retire(struct fa_mm *fm, unsigned long ip, struct fa_tr *tr)
+{
+	bool keep = tr->body ? !tr->body->single : tr->own_len;
+
+	if (!keep) {
+		fa_tr_put(fm, tr, FA_KEEP);
+		return;
+	}
+	if (fa_chain_push(&fm->retired, ip, tr, rnext))
+		fa_tr_put(fm, tr, FA_KEEP);
+}
+
+/*
+ * Free what fa_mn_invalidate() took out of the tables, and give its code
+ * cache space back. Called at a trap, with fm->lock held, in the process.
+ */
+static void fa_reclaim(struct fa_mm *fm)
+{
+	struct llist_node *n;
+
+	for (n = llist_del_all(&fm->dead_body); n;) {
+		struct fa_body *b = llist_entry(n, struct fa_body, dead), *nx;
+
+		n = n->next;
+		for (; b; b = nx) {
+			nx = b->next;
+			b->refs = 1;
+			fa_body_put(fm, b, FA_RECLAIM);
+		}
+	}
+	for (n = llist_del_all(&fm->dead_ex); n;) {
+		struct fa_exit *e = llist_entry(n, struct fa_exit, dead);
+
+		n = n->next;
+		fa_exits_free(fm, e, FA_RECLAIM);
+	}
+	for (n = llist_del_all(&fm->dead_tr); n;) {
+		struct fa_tr *t = llist_entry(n, struct fa_tr, dead);
+
+		n = n->next;
+		fa_trs_free(fm, t, FA_RECLAIM);
+	}
 }
 
 /* A region that starts with the helper blob, within rel32 reach of ip if possible. */
@@ -816,7 +1187,9 @@ static struct fa_region *fa_region_get(struct fa_mm *fm, unsigned long ip)
 	int i, j;
 
 	list_for_each_entry(r, &fm->regions, list) {
-		if (!r->has_blob || r->used + FA_BODY_MAX + FA_ENTRY_MAX * FA_RG_ITEMS > r->size)
+		if (!r->has_blob ||
+		    r->size - r->used + r->free_bytes < FA_BODY_MAX + FA_ENTRY_MAX * FA_RG_ITEMS ||
+		    !fa_alloc_in(r, 0, ULONG_MAX, FA_BODY_MAX))
 			continue;
 		if (fa_near(r->start, ip) && fa_near(r->start + r->size, ip))
 			return r;
@@ -1456,7 +1829,7 @@ static struct fa_tr *fa_tr_store(struct fa_mm *fm, unsigned long ip, u64 stub,
 		return NULL;
 	}
 	if (old)
-		kfree_rcu(old, rcu);
+		fa_tr_retire(fm, ip, old);
 	return tr;
 }
 
@@ -1532,7 +1905,7 @@ static struct fa_tr *fa_make_entry(struct fa_mm *fm, struct fa_region *main,
 	u8 stub[FA_ENTRY_MAX], cur[5], nb[2], old[2];
 	struct fa_tr *tr, *ntr = NULL;	/* ntr: the next instruction, if evicted */
 	int n, why = FW_OK, nf = 5 - it->len, ev_kind = 0;
-	u32 unp = 0;
+	u32 unp = 0, own_len = 0;
 
 	/* what follows may have been patched since the region was read */
 	if (want_patch && copy_from_user(cur, (void __user *)ip, 5))
@@ -1553,8 +1926,8 @@ static struct fa_tr *fa_make_entry(struct fa_mm *fm, struct fa_region *main,
 				r = fa_ev_window(fm, ip, it->len, &addr, nb);
 			if (!r && ntr && ev_kind == FA_EV_INT) {
 				/* made for nothing: an integer instruction needs no record */
-				xa_erase(&fm->tr, ip + it->len);
-				kfree_rcu(ntr, rcu);
+				if (xa_erase(&fm->tr, ip + it->len) == ntr)	/* not unmapped meanwhile */
+					fa_tr_retire(fm, ip + it->len, ntr);
 			}
 			if (!r)
 				ntr = NULL;
@@ -1579,7 +1952,8 @@ static struct fa_tr *fa_make_entry(struct fa_mm *fm, struct fa_region *main,
 		n = fa_emit_entry(stub, addr, map, target);
 		if (fa_poke(addr, stub, n))
 			return NULL;
-		r->used = addr + ALIGN(n, 16) - r->start;
+		own_len = ntr ? ALIGN(FA_EV_SIZE, 16) : ALIGN(n, 16);
+		fa_take(r, addr, own_len);
 		if (ntr) {
 			struct fa_ev_rec rec = {
 				.magic = FA_EV_MAGIC, .len = ntr->len, .nf = nf, .kind = ev_kind,
@@ -1590,12 +1964,20 @@ static struct fa_tr *fa_make_entry(struct fa_mm *fm, struct fa_region *main,
 			memcpy(rec.n_orig, ntr->bytes, nf);
 			if (fa_poke(addr + FA_EV_OFF, &rec, sizeof(rec)))
 				return NULL;
-			r->used = addr + ALIGN(FA_EV_SIZE, 16) - r->start;
 		}
 	}
 	tr = fa_tr_store(fm, ip, addr, it->bytes, it->len);
 	if (!tr)
 		return NULL;
+	if (own_len) {
+		tr->own_r = r;
+		tr->own = addr;
+		tr->own_len = own_len;
+	}
+	if (fm->cur_body) {
+		tr->body = fm->cur_body;
+		fm->cur_body->refs++;
+	}
 	if (want_patch && ntr) {
 		memcpy(old, ntr->bytes, nf);
 		why = fa_ev_poke(ntr, ip + it->len, nb, nf);
@@ -1803,7 +2185,7 @@ static void fa_exits_note(struct fa_mm *fm, const struct fa_rgn *rg, unsigned lo
 
 	for (j = 0; j < rg->nexit; j++) {
 		unsigned long a = fm->rt_avx[j];
-		struct fa_exit *e, *old;
+		struct fa_exit *e;
 
 		if (!a)
 			continue;
@@ -1812,12 +2194,13 @@ static void fa_exits_note(struct fa_mm *fm, const struct fa_rgn *rg, unsigned lo
 			return;
 		e->at = addr + rg->exits[j].jmp;
 		e->t = rg->exits[j].ip;
-		e->next = xa_load(&fm->exits, a);
-		old = xa_store(&fm->exits, a, e, GFP_KERNEL);
-		if (xa_is_err(old)) {
+		e->body = fm->cur_body;
+		if (fa_chain_push(&fm->exits, a, e, next)) {
 			kfree(e);
 			return;
 		}
+		if (e->body)
+			e->body->refs++;
 	}
 }
 
@@ -1859,6 +2242,7 @@ static void fa_retarget(struct fa_mm *fm, unsigned long ip, struct fa_tr *tr)
 		if (xt && !fa_write_jmp(xt, e->at, jmp, 5))
 			stat_retargeted++;
 next:
+		fa_body_put(fm, e->body, FA_KEEP);
 		kfree(e);
 	}
 }
@@ -1899,6 +2283,7 @@ static struct fa_tr *fa_translate_region(struct fa_mm *fm, unsigned long ip,
 	bool need[FA_RG_ITEMS];		/* gets an entry now */
 	unsigned long addr, fresh = via ? 0 : ip;	/* gets an entry even if known */
 	bool single = !fa_patchable(fm, ip, 1);
+	struct fa_body *body, *saved;
 	int i, j, cand, ret = -1;
 
 	if (!main)
@@ -1931,7 +2316,17 @@ static struct fa_tr *fa_translate_region(struct fa_mm *fm, unsigned long ip,
 		fa_exits_aim(fm, rg, addr);
 	if (fa_poke(addr, fm->buf, rg->len))
 		return NULL;
-	main->used = addr + ALIGN(rg->len, 16) - main->start;
+	fa_take(main, addr, rg->len);
+	body = kzalloc(sizeof(*body), GFP_KERNEL);	/* if not, its space stays taken */
+	if (body) {
+		body->r = main;
+		body->start = addr;
+		body->len = ALIGN(rg->len, 16);
+		body->gip = via ?: ip;
+		body->single = single;
+	}
+	saved = fm->cur_body;
+	fm->cur_body = body;	/* fa_make_entry() and fa_exits_note() take references */
 	if (!single)
 		fa_exits_note(fm, rg, addr);
 	stat_translated += rg->n;
@@ -2011,6 +2406,11 @@ static struct fa_tr *fa_translate_region(struct fa_mm *fm, unsigned long ip,
 	/* entered at via, as fa_retarget() needs, even where it cannot be patched */
 	if (via && !xa_load(&fm->tr, via))
 		fa_make_entry(fm, main, rg, &rg->it[0], false);
+	fm->cur_body = saved;
+	if (body && !body->refs) {
+		body->refs = 1;		/* nothing enters it: an orphan from the start */
+		fa_body_put(fm, body, FA_KEEP);
+	}
 	return xa_load(&fm->tr, via ?: ip);
 }
 
@@ -2122,6 +2522,7 @@ static void fa_slow(struct pt_regs *regs)
 		fa_note_file(ip, in.kind == FA_K_VEX && fm->cpuid_mode != 2);
 
 	mutex_lock(&fm->lock);
+	fa_reclaim(fm);
 	n = fa_read_insn(ip, buf);
 	if (!n)
 		goto out;	/* unreadable */

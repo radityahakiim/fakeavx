@@ -219,6 +219,9 @@ if [ $do_module = 1 ]; then
 		r=$(grep RESULT "$log" | tail -1)
 		[ $rc = 0 ] && record "guest: $g" PASS "$r" $secs || record "guest: $g" FAIL "${r:-exit $rc}" $secs
 	done
+	run guest-unmap_test tests/guest/unmap_test tests/guest 2000
+	r=$(grep RESULT "$log" | tail -1)
+	[ $rc = 0 ] && record "guest: unmap_test" PASS "$r" $secs || record "guest: unmap_test" FAIL "${r:-exit $rc}" $secs
 	# cpuid_test: the first run of a new file only teaches fakeavx its cpuid sites
 	tests/guest/cpuid_test >/dev/null 2>&1
 	run guest-cpuid_test tests/guest/cpuid_test
