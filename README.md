@@ -31,6 +31,7 @@ touched at all.
 | `tools/fakeavx-cpuid` | Lists, saves and restores the known `cpuid` sites; manual registration. |
 | `scripts/` | Permanent installation: `install.sh`, `uninstall.sh`, systemd units. |
 | `tools/fakeavx-census` | Reports which instruction-set extensions a binary uses. |
+| `tools/fakeavx-overhead` | How much of a running program's time is fakeavx (`perf` samples split by code cache, kernel, JIT, files), and its hottest translated code. |
 | `tools/prof/` | `fakeavx-prof`: per-instruction profiler and bit-exact verifier (below). |
 | `tests/difftest.c` | Differential test: every instruction form, native AVX vs. translation. Needs an AVX2 machine. |
 | `tests/regtest.c` | Region test: whole test functions run as translated regions vs. a C reference. Needs an AVX2 machine. |
@@ -317,6 +318,30 @@ static analysis assumes when it runs on a machine that has AVX.
 `tools/prof/golden.txt` holds the results of every test recorded on a CPU
 with real AVX2 (`--record`); `--check` compares bit for bit, register by
 register, and prints both values when they differ.
+
+### How much of a real program's time is fakeavx
+
+`fakeavx-prof` measures instruction forms one by one; `tools/fakeavx-overhead`
+measures a running program. It samples the process with `perf` and splits the
+samples into fakeavx's translated code, its helper blob, the module and the
+`#UD` path in the kernel, the program's JIT and other anonymous code, and
+native code per file. For the hottest places in the translated code it shows
+the translated instructions and where they return to in the program
+(file + offset).
+
+```sh
+sudo tools/fakeavx-overhead -t 60 $(pgrep -n claude)    # a running process, 60 s
+sudo tools/fakeavx-overhead -- bun script.js            # a command, until it exits
+```
+
+Run it as root:
+- otherwise it sees only user space, and fakeavx's traps are missing;
+- with `kernel.yama.ptrace_scope` = 1 only root may read another process's
+  memory, which the disassembly needs.
+
+It needs `perf` (Arch: `pacman -S perf`). The code cache is recognized by its
+mappings: anonymous `r-x` of exactly 4 MB (each starts with the helper blob),
+256, 64 or 8 KB. `--keep DIR` keeps the samples for `--analyze DIR`.
 
 ## What is implemented
 

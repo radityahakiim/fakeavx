@@ -1,0 +1,493 @@
+#!/usr/bin/env python3
+"""fakeavx-overhead - where does a program's time go, and how much of it is fakeavx?
+
+  fakeavx-overhead [-t SECONDS] [-F HZ] [--keep DIR] PID
+  fakeavx-overhead [-F HZ] [--keep DIR] -- COMMAND [ARGS...]
+  fakeavx-overhead --analyze DIR [--top N]
+
+Samples the process (all its threads) with perf, then splits the samples into
+fakeavx's code cache (translated code and the helper blob), fakeavx in the
+kernel (traps), the program's JIT and other anonymous code, and native code
+per file. For the hottest places in the code cache it shows the translated
+code and where it returns to in the program (file + offset), which is what
+to look at to make it cheaper.
+
+The code cache is recognized in /proc/PID/maps: anonymous r-x mappings of
+exactly 4 MB (they start with the helper blob), 256, 64 or 8 KB (short-patch
+windows). Needs perf; run as root for kernel samples and the disassembly
+(perf_event_paranoid and ptrace rules apply otherwise). --keep DIR keeps
+perf.data, the samples (perf.txt) and the mappings (maps.txt) for --analyze.
+"""
+import argparse
+import bisect
+import collections
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+TOP = os.path.dirname(HERE)
+MOD = "/sys/module/fakeavx/parameters"
+CACHE_SIZES = {4 << 20: "region", 256 << 10: "window", 64 << 10: "window", 8 << 10: "window"}
+KERNEL_START = 0xFFFF800000000000
+UD_ENTRY = {"asm_exc_invalid_op", "exc_invalid_op", "handle_invalid_op", "do_error_trap",
+            "notify_die", "atomic_notifier_call_chain", "do_trap", "die_notifier"}
+STATS = ["fast", "slow", "translated", "patched", "unpatched", "unmapped", "reclaimed"]
+
+
+def die(msg):
+    print(f"fakeavx-overhead: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def find_perf():
+    p = shutil.which("perf")
+    if not p:
+        die("perf not found (Arch: pacman -S perf)")
+    return p
+
+
+def read_stats():
+    r = {}
+    for s in STATS:
+        try:
+            with open(f"{MOD}/stat_{s}") as f:
+                r[s] = int(f.read())
+        except OSError:
+            pass
+    return r
+
+
+def blob_info():
+    """size of the helper blob and its symbols (offset, name), if built"""
+    size, syms = 0, []
+    try:
+        size = os.path.getsize(os.path.join(TOP, "helpers", "blob.bin"))
+    except OSError:
+        pass
+    elf = os.path.join(TOP, "helpers", "blob.elf")
+    if os.path.exists(elf) and shutil.which("nm"):
+        out = subprocess.run(["nm", "-n", elf], capture_output=True, text=True).stdout
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) == 3 and parts[1] in "tTwW":
+                syms.append((int(parts[0], 16), parts[2]))
+    return size, syms
+
+
+# ------------------------------------------------------------------ collection
+
+def descendants(root):
+    """root and every process below it"""
+    kids = collections.defaultdict(list)
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            with open(f"/proc/{d}/stat") as f:
+                st = f.read()
+            ppid = int(st[st.rindex(")") + 2:].split()[1])
+            kids[ppid].append(int(d))
+        except (OSError, ValueError, IndexError):
+            pass
+    out, todo = [], [root]
+    while todo:
+        p = todo.pop()
+        out.append(p)
+        todo.extend(kids.get(p, []))
+    return out
+
+
+class MapsWatcher(threading.Thread):
+    """snapshots /proc/PID/maps of root (and, for a command, its descendants) until stopped"""
+
+    def __init__(self, root, follow, out):
+        super().__init__(daemon=True)
+        self.root, self.follow, self.out = root, follow, out
+        self.seen = set()
+        self.stop = threading.Event()
+
+    def snap(self):
+        pids = descendants(self.root) if self.follow else [self.root]
+        for pid in pids:
+            try:
+                with open(f"/proc/{pid}/maps") as f:
+                    for line in f:
+                        if " r-xp " in line or " r-xs " in line or " rwxp " in line:
+                            key = (pid, line.rstrip("\n"))
+                            if key not in self.seen:
+                                self.seen.add(key)
+                                self.out.write(f"{pid} {key[1]}\n")
+            except OSError:
+                pass
+        self.out.flush()
+
+    def run(self):
+        while not self.stop.is_set():
+            self.snap()
+            self.stop.wait(0.5)
+        self.snap()
+
+
+def perf_event(perf, full):
+    """cycles if the CPU's counters are there (not in every VM), else cpu-clock"""
+    mod = "" if full else ":u"
+    r = subprocess.run([perf, "stat", "-x,", "-e", "cycles" + mod, "true"],
+                       capture_output=True, text=True)
+    ok = r.returncode == 0 and "not supported" not in r.stderr and "<not counted>" not in r.stderr
+    return ("cycles" if ok else "cpu-clock") + mod
+
+
+def collect(args, outdir):
+    perf = find_perf()
+    full = os.geteuid() == 0
+    try:
+        with open("/proc/sys/kernel/perf_event_paranoid") as f:
+            full = full or int(f.read()) <= 1
+    except OSError:
+        pass
+    ev = perf_event(perf, full)
+    data = os.path.join(outdir, "perf.data")
+    cmd = [perf, "record", "-q", "-F", str(args.freq), "-e", ev, "-o", data]
+    stats0 = read_stats()
+    mapsf = open(os.path.join(outdir, "maps.txt"), "w")
+    t0 = time.time()
+    if args.command:
+        p = subprocess.Popen(cmd + ["--"] + args.command)
+        root, follow = None, True
+        for _ in range(100):	# perf's child, the command
+            kids = [k for k in descendants(p.pid) if k != p.pid]
+            if kids:
+                root = kids[0]
+                break
+            time.sleep(0.05)
+        w = MapsWatcher(root or p.pid, follow, mapsf)
+        w.start()
+        try:
+            rc = p.wait()
+        except KeyboardInterrupt:
+            p.send_signal(signal.SIGINT)
+            rc = p.wait()
+        target = root
+    else:
+        if not os.path.exists(f"/proc/{args.pid}"):
+            die(f"no process {args.pid}")
+        w = MapsWatcher(args.pid, True, mapsf)	# perf -p also samples children forked meanwhile
+        w.start()
+        p = subprocess.Popen(cmd + ["-p", str(args.pid), "--", "sleep", str(args.time)])
+        try:
+            rc = p.wait()
+        except KeyboardInterrupt:
+            p.send_signal(signal.SIGINT)
+            rc = p.wait()
+        target = args.pid
+    w.stop.set()
+    w.join()
+    mapsf.close()
+    secs = time.time() - t0
+    stats1 = read_stats()
+    if not os.path.exists(data):
+        die(f"perf record failed (exit {rc})")
+    with open(os.path.join(outdir, "perf.txt"), "w") as f:
+        subprocess.run([perf, "script", "-i", data, "-F", "pid,ip,sym,dso", "--no-demangle",
+                        "--show-mmap-events", "--show-task-events"],
+                       stdout=f, stderr=subprocess.DEVNULL)
+    with open(os.path.join(outdir, "info.txt"), "w") as f:
+        f.write(f"event {ev}\nseconds {secs:.1f}\ntarget {target}\nkernel {int(full)}\n")
+        for k in STATS:
+            if k in stats0 and k in stats1:
+                f.write(f"stat {k} {stats1[k] - stats0[k]}\n")
+    return target
+
+
+# -------------------------------------------------------------------- analysis
+
+class Maps:
+    def __init__(self, path):
+        self.by_pid = collections.defaultdict(list)	# pid -> sorted [(start, end, perms, path)]
+        with open(path) as f:
+            for line in f:
+                parts = line.split(None, 6)
+                if len(parts) < 6:
+                    continue
+                pid = int(parts[0])
+                lo, hi = (int(x, 16) for x in parts[1].split("-"))
+                name = parts[6].strip() if len(parts) > 6 else ""
+                self.by_pid[pid].append((lo, hi, parts[2], name, int(parts[3], 16)))
+        for v in self.by_pid.values():
+            v.sort()
+
+    def find(self, pid, ip):
+        v = self.by_pid.get(pid, [])
+        i = bisect.bisect_right(v, (ip, float("inf"))) - 1
+        if i >= 0 and v[i][0] <= ip < v[i][1]:
+            return v[i]
+        return None
+
+
+class EventMaps:
+    """mappings as perf saw them being made (PERF_RECORD_MMAP2/FORK/COMM exec), in time order"""
+
+    MMAP = re.compile(r"PERF_RECORD_MMAP2? (\d+)/\d+: \[(0x[0-9a-f]+)\((0x[0-9a-f]+)\) @ (0x[0-9a-f]+|\d+)"
+                      r"[^\]]*\]: (\S+) (.*)$")
+    FORK = re.compile(r"PERF_RECORD_FORK\((\d+):\d+\):\((\d+):\d+\)")
+    EXEC = re.compile(r"PERF_RECORD_COMM exec: .*:(\d+)/\d+")
+
+    def __init__(self, fallback):
+        self.maps = collections.defaultdict(list)	# pid -> [(lo, hi, perms, name, pgoff)]
+        self.sorted = {}
+        self.fallback = fallback
+
+    def event(self, line):
+        m = self.MMAP.search(line)
+        if m:
+            pid, lo, ln = int(m[1]), int(m[2], 16), int(m[3], 16)
+            perms, name = m[5], m[6].strip()
+            if "x" not in perms:
+                return
+            name = "" if name == "//anon" or name.startswith("/anon_hugepage") else name
+            v = [e for e in self.maps[pid] if e[1] <= lo or e[0] >= lo + ln]
+            v.append((lo, lo + ln, perms, name, int(m[4], 0)))
+            self.maps[pid] = v
+            self.sorted.pop(pid, None)
+            return
+        m = self.FORK.search(line)
+        if m:
+            child, parent = int(m[1]), int(m[2])
+            if child != parent and child not in self.maps:
+                self.maps[child] = list(self.maps.get(parent, []))
+            return
+        m = self.EXEC.search(line)
+        if m:
+            self.maps[int(m[1])] = []
+            self.sorted.pop(int(m[1]), None)
+
+    def find(self, pid, ip):
+        v = self.sorted.get(pid)
+        if v is None and pid in self.maps:
+            v = self.sorted[pid] = sorted(self.maps[pid])
+        if v:
+            i = bisect.bisect_right(v, (ip, float("inf"))) - 1
+            if i >= 0 and v[i][0] <= ip < v[i][1]:
+                return v[i]
+        return self.fallback.find(pid, ip)
+
+
+def is_cache(m):
+    lo, hi, perms, name, _ = m
+    return (not name or name.startswith("[anon")) and perms.startswith("r-x") and (hi - lo) in CACHE_SIZES
+
+
+def read_mem(pid, addr, n):
+    try:
+        with open(f"/proc/{pid}/mem", "rb") as f:
+            f.seek(addr)
+            return f.read(n)
+    except (OSError, ValueError, OverflowError):
+        return None
+
+
+def blob_confirmed(pid, m, blob):
+    """a 4 MB code cache region starts with the helper blob"""
+    if not blob:
+        return None
+    b = read_mem(pid, m[0], 64)
+    return None if b is None else b == blob[:64]
+
+
+def disasm(pid, ip, n=96):
+    b = read_mem(pid, ip, n)
+    if not b or not shutil.which("objdump"):
+        return []
+    with tempfile.NamedTemporaryFile(suffix=".bin") as t:
+        t.write(b)
+        t.flush()
+        out = subprocess.run(["objdump", "-D", "-b", "binary", "-m", "i386:x86-64",
+                              f"--adjust-vma={ip:#x}", t.name], capture_output=True, text=True,
+                             env={**os.environ, "DEBUGINFOD_URLS": "", "LC_ALL": "C"}).stdout
+    insns = []
+    for line in out.splitlines():
+        m = re.match(r"\s*([0-9a-f]+):\s+((?:[0-9a-f]{2} )+)\s*(.*)", line)
+        if m:
+            insns.append((int(m[1], 16), m[3].strip()))
+    return insns
+
+
+def where(maps, pid, addr):
+    m = maps.find(pid, addr)
+    if not m or not m[3] or m[3].startswith("["):
+        return None
+    return f"{os.path.basename(m[3])}+{addr - m[0] + m[4]:#x}"
+
+
+def analyze(d, top, live_pid=None):
+    info = {}
+    with open(os.path.join(d, "info.txt")) as f:
+        for line in f:
+            k, _, v = line.rstrip("\n").partition(" ")
+            info.setdefault(k, []).append(v)
+    maps = EventMaps(Maps(os.path.join(d, "maps.txt")))
+    blob_size, blob_syms = blob_info()
+    blob = None
+    if blob_size:
+        with open(os.path.join(TOP, "helpers", "blob.bin"), "rb") as f:
+            blob = f.read()
+    rx = re.compile(r"^\s*(\d+)\s+([0-9a-f]+)\s+(.*?)\s*\((.*)\)\s*$")
+    cat = collections.Counter()
+    files = collections.Counter()
+    ksyms = collections.defaultdict(collections.Counter)	# category -> kernel symbols
+    hot = collections.Counter()
+    blobfn = collections.Counter()
+    cache_maps = {}
+    total = 0
+    with open(os.path.join(d, "perf.txt"), errors="replace") as f:
+        for line in f:
+            if "PERF_RECORD_" in line:
+                maps.event(line)
+                continue
+            m = rx.match(line)
+            if not m:
+                continue
+            pid, ip, sym, dso = int(m[1]), int(m[2], 16), m[3], m[4]
+            total += 1
+            if ip >= KERNEL_START:
+                s = sym.split("+")[0]
+                if "fakeavx" in dso:
+                    cat["fakeavx in the kernel"] += 1
+                    ksyms["fakeavx in the kernel"][s] += 1
+                elif s in UD_ENTRY:
+                    cat["#UD trap entry (kernel)"] += 1
+                    ksyms["#UD trap entry (kernel)"][s] += 1
+                else:
+                    cat["other kernel"] += 1
+                continue
+            mp = maps.find(pid, ip)
+            if mp and is_cache(mp):
+                if CACHE_SIZES[mp[1] - mp[0]] == "region" and ip - mp[0] < blob_size:
+                    cat["fakeavx helper blob"] += 1
+                    off = ip - mp[0]
+                    i = bisect.bisect_right(blob_syms, (off, "~")) - 1
+                    blobfn[blob_syms[i][1] if i >= 0 else f"+{off:#x}"] += 1
+                else:
+                    cat["fakeavx translated code"] += 1
+                    hot[(pid, ip)] += 1
+                    cache_maps[(pid, mp[0])] = mp
+            elif mp and not mp[3]:
+                cat["JIT / other anonymous code"] += 1
+            elif mp:
+                cat["native code"] += 1
+                files[os.path.basename(mp[3])] += 1
+            else:
+                cat["unknown (mapping not seen)"] += 1
+    if not total:
+        die("no samples (is perf allowed to sample that process? try as root)")
+
+    pct = lambda n: f"{100.0 * n / total:5.1f}%"
+    secs = float(info.get("seconds", ["0"])[0])
+    print(f"fakeavx-overhead: {total:,} samples ({info.get('event', ['?'])[0]}) over {secs:.0f} s, "
+          f"target pid {info.get('target', ['?'])[0]}")
+    if info.get("kernel", ["1"])[0] == "0":
+        print("  (user space only: run as root to see kernel time, including fakeavx's traps)")
+    order = ["native code", "JIT / other anonymous code", "fakeavx translated code", "fakeavx helper blob",
+             "fakeavx in the kernel", "#UD trap entry (kernel)", "other kernel", "unknown (mapping not seen)"]
+    fa = sum(cat[k] for k in order if "fakeavx" in k or "#UD" in k)
+    print(f"\n  fakeavx, all of it        {pct(fa)}")
+    for k in order:
+        if cat[k]:
+            print(f"  {k:26}{pct(cat[k])}")
+            if k == "native code":
+                for name, n in files.most_common(6):
+                    print(f"      {name:30}{pct(n)}")
+            if k == "fakeavx helper blob":
+                for name, n in blobfn.most_common(5):
+                    print(f"      {name:30}{pct(n)}")
+            if k in ("fakeavx in the kernel", "#UD trap entry (kernel)"):
+                for name, n in ksyms[k].most_common(5):
+                    print(f"      {name:30}{pct(n)}")
+    stats = {v.split()[0]: int(v.split()[1]) for v in info.get("stat", [])}
+    if stats and secs:
+        print(f"\n  module counters over the run: {stats.get('fast', 0) / secs:,.0f} repeated traps/s, "
+              f"{stats.get('slow', 0) / secs:,.1f} first traps/s, "
+              f"{stats.get('translated', 0):,} instructions translated, "
+              f"{stats.get('unpatched', 0):,} new unpatched sites")
+
+    if hot:
+        # one line per 64-byte block of translated code: a translation is usually in one
+        blocks = collections.Counter()
+        first = {}
+        for (pid, ip), n in hot.items():
+            k = (pid, ip & ~63)
+            blocks[k] += n
+            if k not in first or hot[(pid, ip)] > hot[first[k]]:
+                first[k] = (pid, ip)
+        print(f"\n  hottest translated code ({min(top, len(blocks))} of {len(blocks)} 64-byte blocks with samples):")
+        for (pid, base), n in blocks.most_common(top):
+            _, ip = first[(pid, base)]
+            mp = maps.find(pid, ip)
+            kind = CACHE_SIZES[mp[1] - mp[0]]
+            print(f"  {pct(n)}  {ip:#x}  {kind} {mp[0]:#x} +{ip - mp[0]:#x}")
+            if live_pid is None:
+                continue
+            insns = disasm(pid, ip)
+            back = None
+            for a, text in insns:
+                t = re.search(r"\bj\w+\s+(0x[0-9a-f]+)", text)
+                if t:
+                    tgt = int(t[1], 16)
+                    if not (mp[0] <= tgt < mp[1]):
+                        back = back or where(maps, pid, tgt)
+            for a, text in insns[:8]:
+                print(f"            {a:#x}: {text}")
+            if back:
+                print(f"            ... leaves for {back}")
+        if live_pid is None:
+            print("  (offline: no disassembly; run on a live process for the code and where it returns to)")
+        else:
+            regions = [m for m in cache_maps.values() if CACHE_SIZES[m[1] - m[0]] == "region"]
+            bad = [m for m in regions if blob_confirmed(live_pid, m, blob) is False]
+            if bad:
+                print(f"  note: {len(bad)} 4 MB mapping(s) counted as code cache do not start with the helper blob")
+
+
+def main():
+    ap = argparse.ArgumentParser(usage=__doc__.split("\n\n")[1], add_help=True)
+    ap.add_argument("pid", nargs="?", type=int)
+    ap.add_argument("-t", "--time", type=float, default=30)
+    ap.add_argument("-F", "--freq", type=int, default=999)
+    ap.add_argument("--keep")
+    ap.add_argument("--analyze")
+    ap.add_argument("--top", type=int, default=12)
+    argv = sys.argv[1:]
+    command = []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, command = argv[:i], argv[i + 1:]
+    args = ap.parse_args(argv)
+    args.command = command
+    if args.analyze:
+        analyze(args.analyze, args.top)
+        return
+    if not args.pid and not command:
+        ap.print_usage()
+        sys.exit(2)
+    outdir = args.keep or tempfile.mkdtemp(prefix="fakeavx-overhead.")
+    os.makedirs(outdir, exist_ok=True)
+    try:
+        target = collect(args, outdir)
+        live = target if target and os.path.exists(f"/proc/{target}") else None
+        analyze(outdir, args.top, live)
+        if args.keep:
+            print(f"\n  kept in {outdir} (fakeavx-overhead --analyze {outdir})")
+    finally:
+        if not args.keep:
+            shutil.rmtree(outdir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
