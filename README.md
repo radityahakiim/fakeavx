@@ -343,6 +343,11 @@ It needs `perf` (Arch: `pacman -S perf`). The code cache is recognized by its
 mappings: anonymous `r-x` of exactly 4 MB (each starts with the helper blob),
 256, 64 or 8 KB. `--keep DIR` keeps the samples for `--analyze DIR`.
 
+On the T61, a minute of Claude Code doing ordinary work (6.18 LTS): fakeavx
+0.1% of the samples, nearly all of it in translated code; 0 repeated traps per
+second, 204 instructions translated. The rest was
+Claude Code's own binary (62%), the kernel (26%), JIT code (6%) and libraries.
+
 ## What is implemented
 
 - AVX and AVX2: all 128/256-bit moves, arithmetic, logic, compares (all 32

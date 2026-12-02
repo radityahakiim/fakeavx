@@ -314,8 +314,13 @@ def disasm(pid, ip, n=96):
     insns = []
     for line in out.splitlines():
         m = re.match(r"\s*([0-9a-f]+):\s+((?:[0-9a-f]{2} )+)\s*(.*)", line)
-        if m:
-            insns.append((int(m[1], 16), m[3].strip()))
+        if not m or not m[3].strip():
+            continue	# objdump puts the rest of a long instruction's bytes on a line of its own
+        text = m[3].strip()
+        insns.append((int(m[1], 16), text))
+        # what follows an unconditional jump is padding or another translation
+        if re.match(r"(jmp|ret|ud2|int3|\(bad\))\b", text):
+            break
     return insns
 
 
@@ -366,6 +371,7 @@ def analyze(d, top, live_pid=None):
                     ksyms["#UD trap entry (kernel)"][s] += 1
                 else:
                     cat["other kernel"] += 1
+                    ksyms["other kernel"][s] += 1
                 continue
             mp = maps.find(pid, ip)
             if mp and is_cache(mp):
@@ -388,7 +394,7 @@ def analyze(d, top, live_pid=None):
     if not total:
         die("no samples (is perf allowed to sample that process? try as root)")
 
-    pct = lambda n: f"{100.0 * n / total:5.1f}%"
+    pct = lambda n: f"{100.0 * n / total:5.1f}% {n:>7,}"
     secs = float(info.get("seconds", ["0"])[0])
     print(f"fakeavx-overhead: {total:,} samples ({info.get('event', ['?'])[0]}) over {secs:.0f} s, "
           f"target pid {info.get('target', ['?'])[0]}")
@@ -397,18 +403,19 @@ def analyze(d, top, live_pid=None):
     order = ["native code", "JIT / other anonymous code", "fakeavx translated code", "fakeavx helper blob",
              "fakeavx in the kernel", "#UD trap entry (kernel)", "other kernel", "unknown (mapping not seen)"]
     fa = sum(cat[k] for k in order if "fakeavx" in k or "#UD" in k)
-    print(f"\n  fakeavx, all of it        {pct(fa)}")
+    print(f"\n  {'':28}  share samples")
+    print(f"  {'fakeavx, all of it':28}{pct(fa)}")
     for k in order:
         if cat[k]:
-            print(f"  {k:26}{pct(cat[k])}")
+            print(f"  {k:28}{pct(cat[k])}")
             if k == "native code":
                 for name, n in files.most_common(6):
                     print(f"      {name:30}{pct(n)}")
             if k == "fakeavx helper blob":
                 for name, n in blobfn.most_common(5):
                     print(f"      {name:30}{pct(n)}")
-            if k in ("fakeavx in the kernel", "#UD trap entry (kernel)"):
-                for name, n in ksyms[k].most_common(5):
+            if k in ksyms:
+                for name, n in ksyms[k].most_common(8 if k == "other kernel" else 5):
                     print(f"      {name:30}{pct(n)}")
     stats = {v.split()[0]: int(v.split()[1]) for v in info.get("stat", [])}
     if stats and secs:
