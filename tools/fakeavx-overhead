@@ -359,7 +359,8 @@ def where(maps, pid, addr):
     return f"{os.path.basename(m[3])}+{addr - m[0] + m[4]:#x}"
 
 
-def analyze(d, top, live_pid=None):
+def analyze(d, top, live_pid=None,
+            no_code="offline: no disassembly; run on a live process for the code and where it returns to"):
     info = {}
     with open(os.path.join(d, "info.txt")) as f:
         for line in f:
@@ -482,7 +483,7 @@ def analyze(d, top, live_pid=None):
             if back:
                 print(f"            ... leaves for {back}")
         if live_pid is None:
-            print("  (offline: no disassembly; run on a live process for the code and where it returns to)")
+            print(f"  ({no_code})")
         else:
             regions = [m for m in cache_maps.values() if CACHE_SIZES[m[1] - m[0]] == "region"]
             bad = [m for m in regions if blob_confirmed(live_pid, m, blob) is False]
@@ -516,7 +517,12 @@ def main():
     try:
         target = collect(args, outdir)
         live = target if target and os.path.exists(f"/proc/{target}") else None
-        analyze(outdir, args.top, live)
+        if command:	# the code cache went with the process
+            gone = ("no disassembly: the command has exited, and its code cache with it; to see the code, "
+                    "start the program and give its PID, e.g. -t 30 $(pgrep -n " + os.path.basename(command[0]) + ")")
+        else:
+            gone = "no disassembly: the process exited during sampling, and its code cache with it"
+        analyze(outdir, args.top, live, gone)
         if args.keep:
             print(f"\n  kept in {outdir} (fakeavx-overhead --analyze {outdir})")
     finally:
