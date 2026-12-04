@@ -339,6 +339,10 @@ Run it as root:
 - with `kernel.yama.ptrace_scope` = 1 only root may read another process's
   memory, which the disassembly needs.
 
+Under `sudo`, a command given after `--` still runs as you, with your `HOME`
+and `~/.local/bin` on `PATH`, so `sudo tools/fakeavx-overhead -- claude -p hi`
+uses your Claude Code and its login.
+
 It needs `perf` (Arch: `pacman -S perf`). The code cache is recognized by its
 mappings: anonymous `r-x` of exactly 4 MB (each starts with the helper blob),
 256, 64 or 8 KB. `--keep DIR` keeps the samples for `--analyze DIR`.

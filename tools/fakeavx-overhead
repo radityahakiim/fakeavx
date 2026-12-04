@@ -15,13 +15,16 @@ to look at to make it cheaper.
 The code cache is recognized in /proc/PID/maps: anonymous r-x mappings of
 exactly 4 MB (they start with the helper blob), 256, 64 or 8 KB (short-patch
 windows). Needs perf; run as root for kernel samples and the disassembly
-(perf_event_paranoid and ptrace rules apply otherwise). --keep DIR keeps
+(perf_event_paranoid and ptrace rules apply otherwise). Under sudo, COMMAND
+runs as the user who ran sudo, with their HOME and ~/.local/bin and ~/bin on
+PATH, so a program such as claude finds its own login. --keep DIR keeps
 perf.data, the samples (perf.txt) and the mappings (maps.txt) for --analyze.
 """
 import argparse
 import bisect
 import collections
 import os
+import pwd
 import re
 import shutil
 import signal
@@ -144,6 +147,30 @@ def perf_event(perf, full):
     return ("cycles" if ok else "cpu-clock") + mod
 
 
+def user_command(command):
+    """the command line and environment to run COMMAND with: as the user who
+    ran sudo (not as root, which would have another HOME and write root-owned
+    files into the user's), and found before perf starts, since perf only says
+    'no samples' when it cannot start it"""
+    env = dict(os.environ)
+    uid = int(os.environ.get("SUDO_UID", "0") or 0)
+    wrap = []
+    if os.geteuid() == 0 and uid:
+        pw = pwd.getpwuid(uid)
+        env.update(HOME=pw.pw_dir, USER=pw.pw_name, LOGNAME=pw.pw_name, SHELL=pw.pw_shell)
+        dirs = [os.path.join(pw.pw_dir, ".local", "bin"), os.path.join(pw.pw_dir, "bin")]
+        dirs += [d for d in env.get("PATH", "").split(":") if d and d not in dirs]
+        env["PATH"] = ":".join(dirs)
+        setpriv = shutil.which("setpriv")
+        if not setpriv:
+            die("needs setpriv (util-linux) to run the command as you rather than as root")
+        wrap = [setpriv, f"--reuid={uid}", f"--regid={pw.pw_gid}", "--init-groups", "--"]
+    exe = shutil.which(command[0], path=env.get("PATH"))
+    if not exe:
+        die(f"{command[0]}: command not found; give its full path, e.g. $(command -v {command[0]})")
+    return wrap + [exe] + command[1:], env
+
+
 def collect(args, outdir):
     perf = find_perf()
     full = os.geteuid() == 0
@@ -159,7 +186,8 @@ def collect(args, outdir):
     mapsf = open(os.path.join(outdir, "maps.txt"), "w")
     t0 = time.time()
     if args.command:
-        p = subprocess.Popen(cmd + ["--"] + args.command)
+        argv, env = user_command(args.command)
+        p = subprocess.Popen(cmd + ["--"] + argv, env=env)
         root, follow = None, True
         for _ in range(100):	# perf's child, the command
             kids = [k for k in descendants(p.pid) if k != p.pid]
@@ -392,7 +420,7 @@ def analyze(d, top, live_pid=None):
             else:
                 cat["unknown (mapping not seen)"] += 1
     if not total:
-        die("no samples (is perf allowed to sample that process? try as root)")
+        die("no samples (did the command start? is perf allowed to sample that process? try as root)")
 
     pct = lambda n: f"{100.0 * n / total:5.1f}% {n:>7,}"
     secs = float(info.get("seconds", ["0"])[0])
